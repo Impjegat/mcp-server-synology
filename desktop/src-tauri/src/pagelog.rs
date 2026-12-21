@@ -2,8 +2,9 @@
 //! loads and where the app placed it. Kept in `synology-broker-data/page-log.txt` beside
 //! the app, to find out why the window sometimes stays on the passkey step.
 //!
-//! Nothing secret goes in: a path is written without its query or fragment, and a title
-//! is the page's own heading. Nothing typed into the page is ever seen by the app.
+//! No secret is meant to go in: a path is written as its first part only (a login page's
+//! path carries a request id, which is left out), and a title is one of the broker's
+//! fixed page names. Nothing typed into the page is ever seen by the app.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -46,9 +47,15 @@ pub fn note(text: &str) {
     }
 }
 
-/// A broker address as it goes in the log: its path only.
+/// A broker address as it goes in the log: the first part of its path, and `/…` where
+/// more followed (an id, say), never the query.
 pub fn path_of(url: &url::Url) -> String {
-    url.path().to_string()
+    let path = url.path().trim_start_matches('/');
+    match path.split_once('/') {
+        Some((first, rest)) if !rest.is_empty() => format!("/{first}/…"),
+        Some((first, _)) => format!("/{first}/"),
+        None => format!("/{path}"),
+    }
 }
 
 #[cfg(test)]
@@ -66,6 +73,12 @@ mod tests {
     #[test]
     fn an_address_is_logged_without_its_query() {
         let url = url::Url::parse("https://localhost:8444/private/callback?code=secret#x").unwrap();
-        assert_eq!(path_of(&url), "/private/callback");
+        assert_eq!(path_of(&url), "/private/…");
+        let url = url::Url::parse("https://localhost:8444/login/0123abcd").unwrap();
+        assert_eq!(path_of(&url), "/login/…");
+        for (page, logged) in [("/", "/"), ("/settings", "/settings"), ("/log", "/log")] {
+            let url = url::Url::parse(&format!("https://localhost:8444{page}")).unwrap();
+            assert_eq!(path_of(&url), logged);
+        }
     }
 }

@@ -164,9 +164,9 @@ pub fn explain_update(code: u32) -> String {
                           folder may hold changes of its own."
             .to_string(),
         INSTALL_FAILED => "The broker's code was updated, but what it needs could not be \
-                           installed into its Python (broker_python). Either this PC is \
-                           offline or that Python is missing; the broker may not start until \
-                           this works."
+                           installed into its Python (broker_python): this PC may be offline, \
+                           that Python may be missing, or a package could not be installed. \
+                           The broker may not start until this works."
             .to_string(),
         other => format!("The update ended with error code {other}."),
     }
