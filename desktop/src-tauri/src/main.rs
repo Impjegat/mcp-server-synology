@@ -12,6 +12,7 @@ mod commands;
 mod config;
 mod launch;
 mod monitor;
+mod pagelog;
 mod state;
 mod tray;
 mod trust;

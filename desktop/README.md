@@ -25,6 +25,8 @@ Anything the app has to tell you is a card at the bottom of the window with an *
 - **"This broker is an older version"** with **Update Broker**: see [Updating the broker](#updating-the-broker).
 - **"Windows does not trust the broker's certificate yet"** with **Trust certificate**: see [The broker's certificate](#the-brokers-certificate). Until then the passkey step stays empty and the sidebar's entries are greyed out, because the page cannot load.
 
+`synology-broker-data\page-log.txt` records what the broker's page did: each path it moved to (without anything after `?`), its titles, its loads, and where the app placed it. It holds nothing typed into the page. It helps when the window stays on the passkey step after the passkey was given.
+
 The tray icon has no Quit: its menu opens the broker's pages (Open Broker, Settings) and stops the broker, and a click shows the window.
 
 If the broker stops answering for about half a minute but its process is still alive (a long NAS call can do that), the window says *The broker is not answering* and keeps checking; the app does not end it. If it never recovers, **Sign out** ends it. If its process has ended, the window says it stopped by itself, and the next start shows a fresh sign-in.

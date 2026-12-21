@@ -55,6 +55,7 @@ fn retire_page(page: &Webview) {
     // Under the same lock as `show_page`, so a stop and a show happen one after the other.
     let _one_at_a_time = PAGE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     PAGE_RETIRED.store(true, Ordering::SeqCst);
+    crate::pagelog::note("retired (hidden, blanked)");
     if let Err(error) = page.hide() {
         eprintln!("The broker's page could not be hidden: {error}");
     }
@@ -421,6 +422,15 @@ pub fn show_page(app: &AppHandle, bounds: &Bounds, path: &str) -> Result<(), Str
         return Err("Windows does not trust the broker's certificate yet.".to_string());
     }
     let _one_at_a_time = PAGE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let retired = PAGE_RETIRED.load(Ordering::SeqCst);
+    crate::pagelog::note(&format!(
+        "show {path} at x={} y={} w={} h={}{}",
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        if retired { " (was retired: reloads)" } else { "" }
+    ));
     if let Some(page) = app.get_webview(PAGE_LABEL) {
         if PAGE_RETIRED.load(Ordering::SeqCst) {
             // Left blank when the broker stopped: point it at the broker again. The flag is
@@ -449,13 +459,28 @@ pub fn show_page(app: &AppHandle, bounds: &Bounds, path: &str) -> Result<(), Str
                 return true;
             }
             if next.origin() != origin {
+                crate::pagelog::note(&format!(
+                    "refused a move to another site: {}",
+                    next.origin().ascii_serialization()
+                ));
                 return false;
             }
+            crate::pagelog::note(&format!("moves to {}", crate::pagelog::path_of(next)));
             let _ = on_route.emit_to("main", "page-route", next.path().to_string());
             true
         })
         .on_document_title_changed(move |_, title| {
+            crate::pagelog::note(&format!("title {title:?}"));
             let _ = on_title.emit_to("main", "page-title", title);
+        })
+        .on_page_load(|_, payload| {
+            let event = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => "starts loading",
+                tauri::webview::PageLoadEvent::Finished => "finished loading",
+            };
+            let url = payload.url();
+            let shown = if url.as_str() == BLANK { BLANK.to_string() } else { crate::pagelog::path_of(url) };
+            crate::pagelog::note(&format!("{event} {shown}"));
         });
     if let Some(dir) = crate::page_data_dir() {
         builder = builder.data_directory(dir);
@@ -484,6 +509,7 @@ pub async fn place_page(
 pub async fn hide_page(webview: Webview, app: AppHandle) -> Result<(), String> {
     require_main(&webview)?;
     if let Some(page) = app.get_webview(PAGE_LABEL) {
+        crate::pagelog::note("hidden by the window");
         let _ = page.hide();
     }
     Ok(())
