@@ -325,7 +325,9 @@ mod win {
             None => {
                 let _ = running.terminate();
                 Err(UpdateError::Failed(format!(
-                    "The update did not finish within {} minutes and was stopped.",
+                    "The update did not finish within {} minutes and was stopped. If it had got as \
+                     far as installing what the broker needs, its code is already switched: \
+                     press Update Broker again when the connection is better.",
                     UPDATE_LIMIT.as_secs() / 60
                 )))
             }

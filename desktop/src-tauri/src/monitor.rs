@@ -377,6 +377,22 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_stop_could_not_end_keeps_its_explanation_while_it_answers() {
+        // What `commands::stop` leaves when only the start script ended.
+        let mut state = inner(Phase::Running);
+        state.message = "the broker is still running".to_string();
+        apply(&mut state, UP, None, 7, URL, gone);
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(state.message, "the broker is still running");
+        // Once it is gone the explanation is replaced.
+        for _ in 0..MISSES_BEFORE_STOPPED {
+            apply(&mut state, Probe::Down, None, 7, URL, gone);
+        }
+        assert_eq!(state.phase, Phase::Stopped);
+        assert_eq!(state.message, "The broker stopped by itself.");
+    }
+
+    #[test]
     fn a_stale_look_changes_nothing_at_all() {
         let mut state = inner(Phase::Running);
         state.generation = 9;
