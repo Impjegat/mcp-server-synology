@@ -90,7 +90,7 @@ pub struct Inner {
 impl Inner {
     /// Every start and stop: looks at the broker already on their way are out of date.
     pub fn bump(&mut self) {
-        self.generation += 1;
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 

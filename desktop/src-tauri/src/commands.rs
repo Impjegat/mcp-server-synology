@@ -134,6 +134,10 @@ pub async fn start_broker(
         if matches!(inner.phase, Phase::Starting | Phase::Running) {
             return Err("The broker is already running.".to_string());
         }
+        if inner.stop_check {
+            // Stop is still finding out whether the broker really ended.
+            return Err("The broker is still being stopped. Try again in a few seconds.".to_string());
+        }
         let updating = inner.update_pending;
         // Any look at the broker already on its way is from before this start.
         inner.bump();
