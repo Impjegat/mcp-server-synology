@@ -193,7 +193,15 @@ mod tests {
         assert_eq!(config.broker_python, r"C:\SynologyBroker\app\venv\Scripts\python.exe");
         let config = Config::parse(r#"{"broker_python":"D:\\venv\\Scripts\\python.exe"}"#).unwrap();
         assert_eq!(config.broker_python, r"D:\venv\Scripts\python.exe");
-        for bad in ["", "python", r"C:\\a&b\\python.exe", r"C:\\%TEMP%\\python.exe"] {
+        for bad in [
+            "",
+            "python",
+            r"C:\\a&b\\python.exe",
+            r"C:\\%TEMP%\\python.exe",
+            r"C:\\a!b\\python.exe",
+            r"C:\\a^b\\python.exe",
+            r"C:\\a|b\\python.exe",
+        ] {
             let text = format!(r#"{{"broker_python":"{bad}"}}"#);
             assert!(Config::parse(&text).is_err(), "{bad} was accepted");
         }

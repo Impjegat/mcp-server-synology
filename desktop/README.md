@@ -88,7 +88,8 @@ What it needs, and does not do:
 
 - **Git for Windows**, installed for all users, and a checkout whose `origin` is the repository on GitHub.
 - An app **built from a commit that is on GitHub**. A build from a commit that was never pushed has nothing to fetch.
-- **The broker's virtual environment** at `broker_python`. `pip install -r` leaves what is already installed alone and needs no network when nothing is missing; it fetches only a dependency the new code adds. If that step fails, the code has already been switched, and the broker may not start until it works.
+- **The broker's virtual environment** at `broker_python`. `pip install -r` leaves what is already installed alone and needs no network when nothing is missing; it fetches only a dependency the new code adds. If that step fails, the code has already been switched, and the broker may not start until it works. Installing a package can run that package's own setup code, as the broker's account: no more than the new broker code itself does when it starts, and only for the dependencies of the one commit compiled into the app.
+- **A time limit.** The whole update is ended after 3 minutes, so a stalled download cannot keep the window from closing for longer than that.
 
 ## The passkey in the app's window
 
