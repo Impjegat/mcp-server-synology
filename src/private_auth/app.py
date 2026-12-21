@@ -69,7 +69,10 @@ MAX_JSON_BYTES = 64 * 1024
 #   2: The one-window app: the Clients page (the dashboard and Sign in all in one table,
 #      with dots for the state and the expiry date), settings with a card per client, and
 #      pages that leave out their own navigation when the app shows them.
-PRIVATE_PAGE_LEVEL = 2
+#   3: No new page. A file save (create_file) no longer ends a working sign-in
+#      (PR #39). Raised so the app offers Update Broker to a level 2 broker, which
+#      has that fault.
+PRIVATE_PAGE_LEVEL = 3
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This

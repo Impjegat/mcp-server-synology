@@ -817,13 +817,20 @@ class TestDocuments:
 
     def test_the_guides_error_table_lists_exactly_the_codes_the_adapter_can_say(self):
         from adapter.client import _MESSAGES
+        from broker.errors import (
+            AUTHENTICATION_REQUIRED,
+            AUTHORIZATION_DENIED,
+            SESSION_STILL_ACTIVE,
+        )
 
         guide = _read("docs/MANUAL_AUTHENTICATION.md")
         section = guide.split("What the AI reports, and what it means:")[1].split(
             "Other things people hit"
         )[0]
         mentioned = set(re.findall(r"`([A-Z][A-Z_]+)`", section))
-        assert mentioned == set(_MESSAGES) | {"AUTHENTICATION_REQUIRED", "AUTHORIZATION_DENIED"}
+        # The adapter's own codes, and the broker's that reach the AI in broker mode.
+        broker_codes = {AUTHENTICATION_REQUIRED, AUTHORIZATION_DENIED, SESSION_STILL_ACTIVE}
+        assert mentioned == set(_MESSAGES) | broker_codes
 
     def test_the_guides_numbers_are_the_code_defaults(self):
         from broker.policy import SessionPolicy
