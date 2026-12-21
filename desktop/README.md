@@ -27,7 +27,7 @@ Anything the app has to tell you is a card at the bottom of the window with an *
 
 The tray icon has no Quit: its menu opens the broker's pages (Open Broker, Settings) and stops the broker, and a click shows the window.
 
-If the broker stops answering for about half a minute but its process is still alive (a long NAS call can do that), the window says *The broker is not answering* and keeps checking; the app does not end it. If its process has ended, the window says it stopped by itself, and the next start shows a fresh sign-in.
+If the broker stops answering for about half a minute but its process is still alive (a long NAS call can do that), the window says *The broker is not answering* and keeps checking; the app does not end it. If it never recovers, **Sign out** ends it. If its process has ended, the window says it stopped by itself, and the next start shows a fresh sign-in.
 
 If the broker is already running (started the old way), the app finds it and shows *Running*, but it cannot stop or update a broker it did not start, so **Sign out** is greyed out. That case is not meant to exist: the broker is to be started by this app only (the broker itself does not yet refuse to be started any other way).
 

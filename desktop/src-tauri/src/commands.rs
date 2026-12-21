@@ -266,6 +266,10 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
         inner.generation += 1;
         inner.phase = Phase::Running;
         inner.message = STILL_RUNNING.to_string();
+        drop(inner);
+        publish(app);
+        // An error, so that nothing that needs the broker gone (Update Broker) goes on.
+        return Err(STILL_RUNNING.to_string());
     }
     publish(app);
     result
