@@ -18,14 +18,18 @@ It is a shell around the broker, not a second authority. It never sees your NAS 
 3. Step 2 is the passkey: the broker's own sign-in page shows in the card and asks for it by itself (press its button to try again). Then the card becomes a sidebar (**Clients**, **Settings**, **Log**) with the broker's page beside it.
 4. **Clients** is one table: tick one client, several or all, type the NAS password once, and **Sign in** signs the ticked ones in. **Disconnect** ends them. The last two columns are dots; hover over one to see what it means.
 5. **Sign out** (bottom of the sidebar, or **Back** on the passkey step) stops the broker and returns to the Windows password. There is no other way to leave a signed-in page with the broker still running: the broker is meant to be started by this app and by nothing else.
-6. **The X closes the app, and the broker with it.** Because that disconnects every client, the app asks first while a broker is running. The title bar has the sidebar toggle, Back and Forward through the pages you have visited, a dot for the broker's state (grey stopped, amber starting, green running, amber while a client is waiting, red for a problem), minimise, maximise and close.
+6. **The X closes the app, and the broker with it.** Because that disconnects every client, the app asks first while a broker is running. While **Update Broker** is running it does not close at all, and says so: ending the update halfway could leave the broker's folder locked. The title bar has the sidebar toggle, Back and Forward through the pages you have visited, a dot for the broker's state (grey stopped, amber starting, green running, amber while a client is waiting, red for a problem), minimise, maximise and close.
 
 Anything the app has to tell you is a card at the bottom of the window with an **×** to dismiss it. A dismissed card stays away until its cause goes and comes back. Two of them have a button, and you will meet both the first time:
 
 - **"This broker is an older version"** with **Update Broker**: see [Updating the broker](#updating-the-broker).
 - **"Windows does not trust the broker's certificate yet"** with **Trust certificate**: see [The broker's certificate](#the-brokers-certificate). Until then the passkey step stays empty and the sidebar's entries are greyed out, because the page cannot load.
 
+`synology-broker-data\page-log.txt` records what the broker's page did: each path it moved to (without anything after `?`), its titles, its loads, and where the app placed it. It holds nothing typed into the page. It helps when the window stays on the passkey step after the passkey was given.
+
 The tray icon has no Quit: its menu opens the broker's pages (Open Broker, Settings) and stops the broker, and a click shows the window.
+
+If the broker stops answering for about half a minute but its process is still alive (a long NAS call can do that), the window says *The broker is not answering* and keeps checking; the app does not end it. If it never recovers, **Sign out** ends it. (This needs the start command to keep running while the broker runs, as `start-broker.cmd` does. A start command that launches the broker and exits leaves the app nothing to watch, so a broker started that way is called stopped after about half a minute without an answer, and found again when it answers.) If its process has ended, the window says it stopped by itself, and the next start shows a fresh sign-in.
 
 If the broker is already running (started the old way), the app finds it and shows *Running*, but it cannot stop or update a broker it did not start, so **Sign out** is greyed out. That case is not meant to exist: the broker is to be started by this app only (the broker itself does not yet refuse to be started any other way).
 
@@ -40,6 +44,7 @@ Optional, `synology-broker-app.json` beside the `.exe`. Everything has a default
   "broker_url": "https://localhost:8444",
   "ca_file": "C:\\path\\to\\broker-ca.pem",
   "broker_checkout": "C:\\SynologyBroker\\app\\mcp-server-synology",
+  "broker_python": "C:\\SynologyBroker\\app\\venv\\Scripts\\python.exe",
   "poll_seconds": 10,
   "stop_broker_on_quit": true
 }
@@ -49,6 +54,7 @@ Optional, `synology-broker-app.json` beside the `.exe`. Everything has a default
 - `broker_url` must be `https` on this computer.
 - `ca_file` is the **public** certificate of the CA that signed the broker's certificate: the same file your adapter calls `ca_file`. It must hold that one certificate and no other: a bundle of several is refused, because this is the certificate **Trust certificate** offers to Windows and which one that is must not depend on the order of a file. See [The broker's certificate](#the-brokers-certificate). Leave it out if Windows already trusts the broker's certificate.
 - `broker_checkout` is the folder that holds the broker's code as a git checkout. It must be a full path, and it is refused if it holds a character a command line could misread (`" % & | < > ^ !`).
+- `broker_python` is the broker's own Python, in its virtual environment: **Update Broker** installs the new code's requirements with it (`pip install --no-input`, so it never waits for an answer). It must be a `python.exe` on a drive of this PC (not a share), and the same character rules as `broker_checkout` apply.
 - An unknown or invalid setting is an error shown in the window, not ignored, because this file decides which account your password is used for.
 
 ## The broker's certificate
@@ -73,16 +79,19 @@ The broker's code lives in a folder that only the broker's account can write, so
 The broker says how new it is (`level` in `/healthz`). When that is less than this app needs (level 3: the Clients page, pages that suit the one-window app, and the fix that stops a file save from ending a sign-in), the window says *This broker is an older version*, greys out the pages the broker lacks, and offers **Update Broker**. Pressing it stops the broker and returns to the password box, whose button now reads **Update and Start Broker**. With the password, the app runs one line as the broker's account, hidden, and then starts the broker as usual:
 
 ```text
-git -C <broker_checkout> fetch origin <commit>   and then   git -C <broker_checkout> checkout --detach <commit>
+git -C <broker_checkout> fetch origin <commit>
+git -C <broker_checkout> checkout --detach <commit>
+<broker_python> -m pip install -r <broker_checkout>\requirements.txt
 ```
 
-`<commit>` is the exact commit this app was built from, compiled into the `.exe`; nothing else is fetched and no branch is followed. If a step fails, the window says which (not downloaded: the PC is offline, Git is not installed for that account, or the app was built from a commit that is not on GitHub; not switched to: the folder has changes of its own), nothing is half-applied, and the next start is a plain one with the broker that is there.
+`<commit>` is the exact commit this app was built from, compiled into the `.exe`; nothing else is fetched and no branch is followed. If a step fails, the window says which (not downloaded: the PC is offline, Git is not installed for that account, or the app was built from a commit that is not on GitHub; not switched to: the folder has changes of its own; not installed: the PC is offline or `broker_python` is missing), the first two leave the code as it was, and the next start is a plain one with the broker that is there.
 
 What it needs, and does not do:
 
 - **Git for Windows**, installed for all users, and a checkout whose `origin` is the repository on GitHub.
 - An app **built from a commit that is on GitHub**. A build from a commit that was never pushed has nothing to fetch.
-- It does not install Python packages. No release so far has needed that; if one adds a dependency, its notes will say so and the broker's virtual environment needs `pip install -r requirements.txt` as the broker's account, once.
+- **The broker's virtual environment** at `broker_python`. `pip install -r` leaves what is already installed alone and normally needs no network when nothing is missing (a pip setting of the broker's account can still make it ask its package index); it fetches only a dependency the new code adds. If that step fails, the code has already been switched, and the broker may not start until it works. Installing a package can run that package's own setup code, as the broker's account: no more than the new broker code itself does when it starts, and only for the dependencies of the one commit compiled into the app.
+- **A time limit.** The whole update is ended after 3 minutes, so a stalled download cannot keep the window from closing for longer than that.
 
 ## The passkey in the app's window
 

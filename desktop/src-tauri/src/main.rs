@@ -12,6 +12,7 @@ mod commands;
 mod config;
 mod launch;
 mod monitor;
+mod pagelog;
 mod state;
 mod tray;
 mod trust;
@@ -113,6 +114,24 @@ fn confirm_close(owner: Option<isize>) -> bool {
     }
 }
 
+/// Say, in a box owned by the app's window, that it cannot close yet.
+#[cfg(windows)]
+fn tell_to_wait(owner: Option<isize>) {
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+
+    let owner = owner.map(|raw| HWND(raw as *mut core::ffi::c_void));
+    unsafe {
+        MessageBoxW(
+            owner,
+            w!("The broker is being updated. Close the app when the update has finished."),
+            w!("Synology Broker"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 fn main() {
     let (config, mut config_error) = match Config::load(&exe_dir()) {
         Ok(config) => (config, None),
@@ -163,6 +182,20 @@ fn main() {
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle().clone();
+                if commands::close_must_wait(&app) {
+                    // Ending the update halfway could leave the broker's checkout locked
+                    // or half switched, in a folder only the broker's account can mend.
+                    api.prevent_close();
+                    if CONFIRMING.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let owner = window.hwnd().ok().map(|hwnd| hwnd.0 as isize);
+                    std::thread::spawn(move || {
+                        tell_to_wait(owner);
+                        CONFIRMING.store(false, Ordering::SeqCst);
+                    });
+                    return;
+                }
                 if !commands::close_needs_confirmation(&app) {
                     app.exit(0);
                     return;

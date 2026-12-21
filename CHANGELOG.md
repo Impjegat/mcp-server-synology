@@ -4,6 +4,13 @@
 
 ### Fixed
 - **Saving a file (`create_file`) no longer signs the client out.** Since the session-leak hardening, an upload carried `_sid` only in its multipart body. DSM does not read it there, so it answered 119 ("SID not found") to a session that worked, and the broker ended the sign-in. Every save failed, and each new sign-in was ended by the next save. Uploads now send the API and the session in the address, as DSM's own page does; errors are redacted as for the GETs, which already do this. Separately, before the broker ends a sign-in because one request was refused as if signed out, it now checks the session with one read (`SYNO.FileStation.Info get`). If that works, the sign-in is kept and the tool answers `SESSION_STILL_ACTIVE`; nothing that request asked for was done. Any other outcome ends the sign-in as before.
+- **The desktop app no longer kills a broker that is only slow** (`desktop/`). After three missed health checks it let go of the broker's process, which ends it through the app's job. It now keeps a broker whose process is alive and says it is not answering.
+- **The desktop app no longer adopts a broker it has just stopped as "started outside the app"**, which greyed out Start after Sign out or Update Broker. A health check that began before a start or a stop is ignored.
+- **After the broker stops on its own, the next start shows a fresh sign-in** instead of the old broker's last page.
+- **The desktop app's window, and Stop, wait while Update Broker runs** (at most 3 minutes), because ending git halfway could leave the broker's checkout locked.
+- **Stop checks that the broker really ended** when Windows would not hold it in the app's job, and says so if only its start script did.
+- **The desktop app keeps a short page log** (`synology-broker-data/page-log.txt`): the paths the broker's page moves to (without query), its titles (the broker's pages use fixed names such as *Sign in* or *Clients*; an error page's own title is logged as it is), its loads and where the app places it, to find why the window sometimes stays on the passkey step. Nothing typed into the page is seen; it starts again past 256 KB.
+- **Update Broker installs the new code's `requirements.txt`** into the broker's venv (new setting `broker_python`), so a new dependency no longer leaves a broker that cannot start.
 - **The desktop app offers Update Broker to a broker that has that fault.** The broker's private-page level is now 3 and the app requires 3. No page changed; a level 2 broker is now called older, so the app updates it to the commit the app was built from.
 
 ### Changed

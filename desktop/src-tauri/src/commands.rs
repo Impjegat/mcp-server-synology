@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tauri::webview::WebviewBuilder;
@@ -18,7 +18,7 @@ use tauri::{
 use zeroize::Zeroizing;
 
 use crate::launch::{self, Owned, UpdateError};
-use crate::state::{AppState, Phase, Stage, Status, BROKER_COMMIT};
+use crate::state::{close_blocked, AppState, Phase, Stage, Status, BROKER_COMMIT};
 use crate::{monitor, tray, trust};
 
 /// The only places on the broker's page the app opens. Anything else is refused.
@@ -55,6 +55,7 @@ fn retire_page(page: &Webview) {
     // Under the same lock as `show_page`, so a stop and a show happen one after the other.
     let _one_at_a_time = PAGE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     PAGE_RETIRED.store(true, Ordering::SeqCst);
+    crate::pagelog::note("retired (hidden, blanked)");
     if let Err(error) = page.hide() {
         eprintln!("The broker's page could not be hidden: {error}");
     }
@@ -64,6 +65,14 @@ fn retire_page(page: &Webview) {
         if let Err(error) = page.navigate(blank) {
             eprintln!("The broker's page could not be blanked: {error}");
         }
+    }
+}
+
+/// Take the broker's page away, if there is one: for a broker that stopped however it
+/// stopped. Not to be called on the main thread (see `PAGE_LOCK`).
+pub fn retire(app: &AppHandle) {
+    if let Some(page) = app.get_webview(PAGE_LABEL) {
+        retire_page(&page);
     }
 }
 
@@ -125,10 +134,17 @@ pub async fn start_broker(
         if matches!(inner.phase, Phase::Starting | Phase::Running) {
             return Err("The broker is already running.".to_string());
         }
+        if inner.stop_check {
+            // Stop is still finding out whether the broker really ended.
+            return Err("The broker is still being stopped. Try again in a few seconds.".to_string());
+        }
         let updating = inner.update_pending;
+        // Any look at the broker already on its way is from before this start.
+        inner.bump();
         inner.phase = Phase::Starting;
         inner.stage = Some(if updating { Stage::Updating } else { Stage::Launching });
         inner.message.clear();
+        inner.not_answering = false;
         // The time the broker has to answer is counted from when it is launched, not
         // from here: an update comes first and takes as long as it takes.
         inner.starting_since = None;
@@ -142,7 +158,13 @@ pub async fn start_broker(
     let worker = app.clone();
     let attempt = tauri::async_runtime::spawn_blocking(move || {
         if updating {
-            match launch::update(&config.account, &password, &config.broker_checkout, BROKER_COMMIT) {
+            match launch::update(
+                &config.account,
+                &password,
+                &config.broker_checkout,
+                BROKER_COMMIT,
+                &config.broker_python,
+            ) {
                 Ok(()) => {}
                 Err(UpdateError::NotStarted(message)) => return Attempt::NotStarted(message),
                 Err(UpdateError::Failed(message)) => return Attempt::UpdateFailed(message),
@@ -198,52 +220,140 @@ pub async fn start_broker(
     Ok(())
 }
 
+/// Said when ending what the app started did not end the broker.
+const STILL_RUNNING: &str = "Windows let the app end only the start command, not the broker it \
+    started, so the broker is still running. Stop it as the broker's account, for example in \
+    Task Manager.";
+
 /// End a broker this app started. See `Owned::terminate` for what that does to its
 /// NAS sessions.
-pub fn stop(app: &AppHandle) -> Result<(), String> {
+pub async fn stop(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let result = {
+    let (result, only_its_start_command) = {
         let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if close_blocked(inner.phase, inner.stage) {
+            return Err("The broker is being updated. Stop it when the update has finished.".to_string());
+        }
         match inner.owned.take() {
-            None if inner.phase == Phase::Running => Err(
-                "This broker was not started by the app, so the app cannot stop it.".to_string(),
+            // A broker that outlived an earlier Stop: say that again, not that it was
+            // started elsewhere.
+            None if inner.phase == Phase::Running && inner.message == STILL_RUNNING => {
+                (Err(STILL_RUNNING.to_string()), false)
+            }
+            None if inner.phase == Phase::Running => (
+                Err("This broker was not started by the app, so the app cannot stop it.".to_string()),
+                false,
             ),
-            None => Ok(()),
+            None => (Ok(()), false),
             Some(owned) => {
+                let in_job = owned.in_job;
                 let ended = owned.terminate();
                 if ended.is_ok() {
+                    // A look at the broker taken before this saw it up: it must not
+                    // bring it back as one started outside the app.
+                    inner.bump();
                     inner.phase = Phase::Stopped;
                     inner.stage = None;
                     inner.message.clear();
                     inner.attention = None;
                     inner.alerts.reset();
+                    inner.not_answering = false;
+                    // Until Stop knows whether the broker really ended, no look at it
+                    // is used: one could take it for a broker started elsewhere.
+                    inner.stop_check = !in_job;
+                    (ended, !in_job)
                 } else {
                     inner.owned = Some(owned);
+                    (ended, false)
                 }
-                ended
             }
         }
     };
-    if result.is_ok() {
+    if result.is_ok() && !only_its_start_command {
         // Its page is gone with it.
-        if let Some(page) = app.get_webview(PAGE_LABEL) {
-            retire_page(&page);
+        retire(app);
+    }
+    if only_its_start_command {
+        // Clears `stop_check` however this ends, even if this task is dropped midway:
+        // left set, it would refuse every start and every look at the broker.
+        let check = StopCheck::new(&state);
+        let still_running = still_answers(&state).await;
+        // In one step with the result below, so no look slips in between.
+        let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.stop_check = false;
+        inner.bump();
+        // Cleared just above, under the lock this guard would take again.
+        check.disarm();
+        if !still_running {
+            drop(inner);
+            // Only now is it known to be gone, and its page with it.
+            retire(app);
+            publish(app);
+            return result;
         }
+        // Windows would not hold the broker in the app's job, so ending the process the
+        // app started ended only the start script. Say so, rather than call it stopped
+        // and then find it again as a broker started elsewhere.
+        inner.phase = Phase::Running;
+        inner.message = STILL_RUNNING.to_string();
+        drop(inner);
+        publish(app);
+        // An error, so that nothing that needs the broker gone (Update Broker) goes on.
+        return Err(STILL_RUNNING.to_string());
     }
     publish(app);
     result
 }
 
+/// Clears `Inner::stop_check` when dropped, unless disarmed.
+struct StopCheck<'a>(Option<&'a AppState>);
+
+impl<'a> StopCheck<'a> {
+    fn new(state: &'a AppState) -> Self {
+        StopCheck(Some(state))
+    }
+
+    /// For when the flag was cleared by hand, with the lock held: dropping this then
+    /// does nothing, so it never waits on that lock.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopCheck<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0 {
+            state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stop_check = false;
+        }
+    }
+}
+
+/// Whether the broker still answers a few seconds after it was ended. Any answer
+/// counts, checked certificate or not: what is asked is only whether it is still there.
+/// Five seconds at most in all, however slow each look is: Start waits on this.
+async fn still_answers(state: &AppState) -> bool {
+    let looking = async {
+        loop {
+            if crate::monitor::health(&state.diagnostic_client, &state.config.broker_url).await.is_none() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    // Still answering, or too slow to tell, after five seconds: it is still there.
+    tokio::time::timeout(Duration::from_secs(5), looking).await.unwrap_or(true)
+}
+
 #[tauri::command]
 pub async fn stop_broker(webview: Webview, app: AppHandle) -> Result<(), String> {
     require_main(&webview)?;
-    stop(&app)
+    stop(&app).await
 }
 
 pub fn spawn_stop(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = stop(&app);
+        let _ = stop(&app).await;
     });
 }
 
@@ -269,7 +379,7 @@ pub async fn prepare_update(webview: Webview, app: AppHandle) -> Result<(), Stri
             _ => {}
         }
     }
-    stop(&app)?;
+    stop(&app).await?;
     state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).update_pending = true;
     publish(&app);
     Ok(())
@@ -356,6 +466,15 @@ pub fn show_page(app: &AppHandle, bounds: &Bounds, path: &str) -> Result<(), Str
         return Err("Windows does not trust the broker's certificate yet.".to_string());
     }
     let _one_at_a_time = PAGE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let retired = PAGE_RETIRED.load(Ordering::SeqCst);
+    crate::pagelog::note(&format!(
+        "show {path} at x={} y={} w={} h={}{}",
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        if retired { " (was retired: reloads)" } else { "" }
+    ));
     if let Some(page) = app.get_webview(PAGE_LABEL) {
         if PAGE_RETIRED.load(Ordering::SeqCst) {
             // Left blank when the broker stopped: point it at the broker again. The flag is
@@ -384,13 +503,28 @@ pub fn show_page(app: &AppHandle, bounds: &Bounds, path: &str) -> Result<(), Str
                 return true;
             }
             if next.origin() != origin {
+                crate::pagelog::note(&format!(
+                    "refused a move to another site: {}",
+                    next.origin().ascii_serialization()
+                ));
                 return false;
             }
+            crate::pagelog::note(&format!("moves to {}", crate::pagelog::path_of(next)));
             let _ = on_route.emit_to("main", "page-route", next.path().to_string());
             true
         })
         .on_document_title_changed(move |_, title| {
+            crate::pagelog::note(&format!("title {title:?}"));
             let _ = on_title.emit_to("main", "page-title", title);
+        })
+        .on_page_load(|_, payload| {
+            let event = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => "starts loading",
+                tauri::webview::PageLoadEvent::Finished => "finished loading",
+            };
+            let url = payload.url();
+            let shown = if url.as_str() == BLANK { BLANK.to_string() } else { crate::pagelog::path_of(url) };
+            crate::pagelog::note(&format!("{event} {shown}"));
         });
     if let Some(dir) = crate::page_data_dir() {
         builder = builder.data_directory(dir);
@@ -419,6 +553,7 @@ pub async fn place_page(
 pub async fn hide_page(webview: Webview, app: AppHandle) -> Result<(), String> {
     require_main(&webview)?;
     if let Some(page) = app.get_webview(PAGE_LABEL) {
+        crate::pagelog::note("hidden by the window");
         let _ = page.hide();
     }
     Ok(())
@@ -451,6 +586,13 @@ pub async fn open_broker(
 pub fn spawn_open(app: &AppHandle, path: &'static str) {
     crate::show_main(app);
     let _ = app.emit_to("main", "open-page", path);
+}
+
+/// Whether the window must wait before it closes (see `state::close_blocked`).
+pub fn close_must_wait(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    close_blocked(inner.phase, inner.stage)
 }
 
 /// Whether closing the window now would end a broker (see
