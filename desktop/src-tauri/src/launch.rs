@@ -64,6 +64,7 @@ pub fn explain_error(code: u32, account: &str, start_command: &str) -> String {
 /// What the update line exits with when a step fails, so the failure can be put in words.
 const FETCH_FAILED: u32 = 21;
 const SWITCH_FAILED: u32 = 22;
+const INSTALL_FAILED: u32 = 23;
 
 /// How long the update may take before it is given up on and ended.
 pub const UPDATE_LIMIT: Duration = Duration::from_secs(180);
@@ -90,22 +91,29 @@ pub fn commit_ok(commit: &str) -> bool {
 }
 
 /// The one line that brings the broker's checkout to `commit`: fetch exactly that
-/// commit from the checkout's own `origin`, then switch to it. Nothing else is fetched
-/// or run, and each of the three values is refused unless it is plainly what it should
-/// be, because this line runs as the broker's account.
+/// commit from the checkout's own `origin`, switch to it, then install what that
+/// commit's `requirements.txt` asks for into the broker's own Python (its venv), so a
+/// new dependency does not stop the broker from starting. Nothing else is fetched or
+/// run, and each of the four values is refused unless it is plainly what it should be,
+/// because this line runs as the broker's account.
 ///
 /// It goes through `cmd.exe` so that both steps run under one sign-in and git is found
 /// the way that account finds it. What keeps that safe:
 /// - `/d` skips any AutoRun command, and `/s` makes cmd drop only the outermost pair of
 ///   quotes and take the rest as written;
-/// - the two paths are always inside quotes, where `& | < > ^ ( ) ; , =` and spaces are
+/// - the three paths are always inside quotes, where `& | < > ^ ( ) ; , =` and spaces are
 ///   ordinary characters;
 /// - the characters that are not ordinary even inside quotes are refused outright by
 ///   `plain_path`: a quote (which would end the quoting), `%` and `!` (which expand
 ///   variables there), and control characters. `& | < > ^` are refused too, though
 ///   quotes already disarm them;
 /// - the commit is forty hexadecimal digits and nothing else.
-pub fn update_command_line(git: &str, checkout: &str, commit: &str) -> Result<String, String> {
+pub fn update_command_line(
+    git: &str,
+    checkout: &str,
+    commit: &str,
+    python: &str,
+) -> Result<String, String> {
     if !commit_ok(commit) {
         return Err("This build of the app does not know which broker version to fetch.".to_string());
     }
@@ -119,13 +127,26 @@ pub fn update_command_line(git: &str, checkout: &str, commit: &str) -> Result<St
     if !plain_path(git) {
         return Err("The path to git contains a character that is not allowed.".to_string());
     }
+    let python = python.trim();
+    if !plain_path(python) || !Path::new(python).is_absolute() {
+        return Err(
+            "broker_python must be a full path with none of these characters: \" % & | < > ^ !"
+                .to_string(),
+        );
+    }
     // The checkout belongs to the broker's account and nobody else can write to it, so
     // git's ownership check has nothing to add; without this, a checkout whose owner is
     // recorded as an administrator would stop the update with an error nobody sees.
     let git = format!("\"{git}\" -c safe.directory=* -C \"{checkout}\"");
+    // `pip install -r` leaves what is already there alone and needs no network when
+    // nothing is missing, so an update that adds no dependency costs nothing here.
+    let pip = format!(
+        "\"{python}\" -m pip install --quiet --disable-pip-version-check -r \"{checkout}\\requirements.txt\""
+    );
     Ok(format!(
         "cmd.exe /d /s /c \"({git} fetch --quiet origin {commit} || exit {FETCH_FAILED}) && \
-         ({git} checkout --quiet --detach {commit} || exit {SWITCH_FAILED})\""
+         ({git} checkout --quiet --detach {commit} || exit {SWITCH_FAILED}) && \
+         ({pip} || exit {INSTALL_FAILED})\""
     ))
 }
 
@@ -141,6 +162,11 @@ pub fn explain_update(code: u32) -> String {
             .to_string(),
         SWITCH_FAILED => "The update was downloaded but could not be switched to. The broker's \
                           folder may hold changes of its own."
+            .to_string(),
+        INSTALL_FAILED => "The broker's code was updated, but what it needs could not be \
+                           installed into its Python (broker_python). Either this PC is \
+                           offline or that Python is missing; the broker may not start until \
+                           this works."
             .to_string(),
         other => format!("The update ended with error code {other}."),
     }
@@ -287,8 +313,10 @@ mod win {
         password: &str,
         checkout: &str,
         commit: &str,
+        python: &str,
     ) -> Result<(), UpdateError> {
-        let line = update_command_line(&find_git(), checkout, commit).map_err(UpdateError::Failed)?;
+        let line = update_command_line(&find_git(), checkout, commit, python)
+            .map_err(UpdateError::Failed)?;
         let running = start(account, password, &line, system_root().as_deref(), true)
             .map_err(|code| UpdateError::NotStarted(explain_error(code, account, "cmd.exe")))?;
         match running.wait(UPDATE_LIMIT) {
@@ -472,35 +500,42 @@ mod tests {
         assert!(!commit_ok("0123456789abcdef0123456789abcdef0123456&"));
     }
 
+    const PYTHON: &str = r"C:\SynologyBroker\app\venv\Scripts\python.exe";
+
     #[test]
     fn the_update_fetches_exactly_one_commit_and_switches_to_it() {
         let line = update_command_line(
             r"C:\Program Files\Git\cmd\git.exe",
             r"C:\SynologyBroker\app\mcp-server-synology",
             COMMIT,
+            PYTHON,
         )
         .unwrap();
         let git = "\"C:\\Program Files\\Git\\cmd\\git.exe\" -c safe.directory=* -C \"C:\\SynologyBroker\\app\\mcp-server-synology\"";
+        let pip = "\"C:\\SynologyBroker\\app\\venv\\Scripts\\python.exe\" -m pip install --quiet \
+                   --disable-pip-version-check -r \"C:\\SynologyBroker\\app\\mcp-server-synology\\requirements.txt\"";
         assert_eq!(
             line,
             format!(
                 "cmd.exe /d /s /c \"({git} fetch --quiet origin {COMMIT} || exit 21) && \
-                 ({git} checkout --quiet --detach {COMMIT} || exit 22)\""
+                 ({git} checkout --quiet --detach {COMMIT} || exit 22) && \
+                 ({pip} || exit 23)\""
             )
         );
     }
 
     #[test]
     fn a_trailing_slash_on_the_checkout_cannot_swallow_its_closing_quote() {
-        let line = update_command_line("git", "C:\\broker\\app\\", COMMIT).unwrap();
+        let line = update_command_line("git", "C:\\broker\\app\\", COMMIT, PYTHON).unwrap();
         assert!(line.contains("-C \"C:\\broker\\app\" fetch"), "{line}");
+        assert!(line.contains("-r \"C:\\broker\\app\\requirements.txt\""), "{line}");
     }
 
     #[test]
     fn an_update_that_could_run_something_else_is_refused() {
         let good = r"C:\SynologyBroker\app";
         for commit in ["", "main", "HEAD; calc", "0123456789abcdef0123456789abcdef0123456\""] {
-            assert!(update_command_line("git", good, commit).is_err(), "commit {commit:?}");
+            assert!(update_command_line("git", good, commit, PYTHON).is_err(), "commit {commit:?}");
         }
         for checkout in [
             "",
@@ -515,9 +550,11 @@ mod tests {
             "C:\\a!b",
             "C:\\a\nb",
         ] {
-            assert!(update_command_line("git", checkout, COMMIT).is_err(), "checkout {checkout:?}");
+            assert!(update_command_line("git", checkout, COMMIT, PYTHON).is_err(), "checkout {checkout:?}");
+            // The same rules for the broker's Python.
+            assert!(update_command_line("git", good, COMMIT, checkout).is_err(), "python {checkout:?}");
         }
-        assert!(update_command_line("git\" & calc & \"", good, COMMIT).is_err());
+        assert!(update_command_line("git\" & calc & \"", good, COMMIT, PYTHON).is_err());
     }
 
     #[test]
@@ -544,6 +581,8 @@ mod tests {
             assert!(explain_update(21).contains(cause), "{cause} is not mentioned");
         }
         assert!(explain_update(22).contains("could not be switched to"));
+        assert!(explain_update(23).contains("could not be"));
+        assert!(explain_update(23).contains("broker_python"));
         assert!(explain_update(7).contains("error code 7"));
     }
 
@@ -584,7 +623,9 @@ mod tests {
 
         fn commit(origin: &Path, text: &str) -> String {
             std::fs::write(origin.join("broker.txt"), text).unwrap();
-            git(origin, &["add", "broker.txt"]);
+            // Nothing to install, so pip needs no network.
+            std::fs::write(origin.join("requirements.txt"), "# nothing\n").unwrap();
+            git(origin, &["add", "broker.txt", "requirements.txt"]);
             git(origin, &["commit", "--quiet", "-m", text]);
             git(origin, &["rev-parse", "HEAD"])
         }
@@ -615,6 +656,22 @@ mod tests {
             Some((Scratch(root), checkout, first, second))
         }
 
+        /// A Python with pip, as a full path: the one running `python` on this PATH.
+        /// `None` (and the test skipped) if there is none.
+        fn python() -> Option<String> {
+            let output = Command::new("python")
+                .args(["-c", "import pip, sys; print(sys.executable)"])
+                .output()
+                .ok()?;
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            (output.status.success() && plain_path(&path) && Path::new(&path).is_absolute())
+                .then_some(path)
+                .or_else(|| {
+                    eprintln!("no python with pip on PATH: skipped");
+                    None
+                })
+        }
+
         /// Run the line exactly as it would be handed to Windows.
         fn run(line: &str) -> i32 {
             let arguments = line.strip_prefix("cmd.exe ").expect("the line runs cmd.exe");
@@ -624,8 +681,9 @@ mod tests {
         #[test]
         fn it_brings_the_checkout_to_the_commit() {
             let Some((_scratch, checkout, first, second)) = scene("ok") else { return };
+            let Some(py) = python() else { return };
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first);
-            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second).unwrap();
+            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second, &py).unwrap();
             assert_eq!(run(&line), 0);
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), second);
             assert_eq!(std::fs::read_to_string(checkout.join("broker.txt")).unwrap(), "second");
@@ -644,6 +702,7 @@ mod tests {
             let Some((scratch, checkout, first, second)) = scene_in("punctuation", folder) else {
                 return;
             };
+            let Some(py) = python() else { return };
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first);
             let listing = |dir: &Path| -> Vec<std::ffi::OsString> {
                 let mut names: Vec<_> =
@@ -653,7 +712,7 @@ mod tests {
             };
             let before = listing(&scratch.0);
 
-            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second).unwrap();
+            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second, &py).unwrap();
             assert_eq!(run(&line), 0);
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), second);
             assert_eq!(std::fs::read_to_string(checkout.join("broker.txt")).unwrap(), "second");
@@ -665,8 +724,10 @@ mod tests {
         #[test]
         fn a_commit_the_origin_does_not_have_is_a_download_failure() {
             let Some((_scratch, checkout, first, _)) = scene("missing") else { return };
+            // Never reached: these fail before the install step.
+            let py = super::PYTHON.to_string();
             let unknown = "0123456789abcdef0123456789abcdef01234567";
-            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), unknown).unwrap();
+            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), unknown, &py).unwrap();
             assert_eq!(run(&line), 21);
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first, "the checkout moved");
         }
@@ -674,8 +735,10 @@ mod tests {
         #[test]
         fn a_checkout_with_changes_of_its_own_is_left_alone() {
             let Some((_scratch, checkout, first, second)) = scene("dirty") else { return };
+            // Never reached: these fail before the install step.
+            let py = super::PYTHON.to_string();
             std::fs::write(checkout.join("broker.txt"), "edited by hand").unwrap();
-            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second).unwrap();
+            let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second, &py).unwrap();
             assert_eq!(run(&line), 22);
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first);
             assert_eq!(
@@ -686,10 +749,24 @@ mod tests {
         }
 
         #[test]
+        fn a_python_that_cannot_install_is_its_own_failure_after_the_switch() {
+            let Some((scratch, checkout, _, second)) = scene("no python") else { return };
+            let missing = scratch.0.join("no such python.exe");
+            let line =
+                update_command_line(&find_git(), checkout.to_str().unwrap(), &second, missing.to_str().unwrap())
+                    .unwrap();
+            assert_eq!(run(&line), 23);
+            // The code was switched; only the install failed, and the message says so.
+            assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), second);
+        }
+
+        #[test]
         fn a_folder_that_is_not_a_checkout_is_a_download_failure() {
             let Some((scratch, _, _, second)) = scene("nowhere") else { return };
+            // Never reached: these fail before the install step.
+            let py = super::PYTHON.to_string();
             let nowhere = scratch.0.join("not here");
-            let line = update_command_line(&find_git(), nowhere.to_str().unwrap(), &second).unwrap();
+            let line = update_command_line(&find_git(), nowhere.to_str().unwrap(), &second, &py).unwrap();
             assert_eq!(run(&line), 21);
         }
     }

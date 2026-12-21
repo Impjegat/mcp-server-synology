@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tauri::webview::WebviewBuilder;
@@ -18,7 +18,7 @@ use tauri::{
 use zeroize::Zeroizing;
 
 use crate::launch::{self, Owned, UpdateError};
-use crate::state::{AppState, Phase, Stage, Status, BROKER_COMMIT};
+use crate::state::{close_blocked, AppState, Phase, Stage, Status, BROKER_COMMIT};
 use crate::{monitor, tray, trust};
 
 /// The only places on the broker's page the app opens. Anything else is refused.
@@ -64,6 +64,14 @@ fn retire_page(page: &Webview) {
         if let Err(error) = page.navigate(blank) {
             eprintln!("The broker's page could not be blanked: {error}");
         }
+    }
+}
+
+/// Take the broker's page away, if there is one: for a broker that stopped however it
+/// stopped. Not to be called on the main thread (see `PAGE_LOCK`).
+pub fn retire(app: &AppHandle) {
+    if let Some(page) = app.get_webview(PAGE_LABEL) {
+        retire_page(&page);
     }
 }
 
@@ -126,6 +134,8 @@ pub async fn start_broker(
             return Err("The broker is already running.".to_string());
         }
         let updating = inner.update_pending;
+        // Any look at the broker already on its way is from before this start.
+        inner.generation += 1;
         inner.phase = Phase::Starting;
         inner.stage = Some(if updating { Stage::Updating } else { Stage::Launching });
         inner.message.clear();
@@ -142,7 +152,13 @@ pub async fn start_broker(
     let worker = app.clone();
     let attempt = tauri::async_runtime::spawn_blocking(move || {
         if updating {
-            match launch::update(&config.account, &password, &config.broker_checkout, BROKER_COMMIT) {
+            match launch::update(
+                &config.account,
+                &password,
+                &config.broker_checkout,
+                BROKER_COMMIT,
+                &config.broker_python,
+            ) {
                 Ok(()) => {}
                 Err(UpdateError::NotStarted(message)) => return Attempt::NotStarted(message),
                 Err(UpdateError::Failed(message)) => return Attempt::UpdateFailed(message),
@@ -198,52 +214,85 @@ pub async fn start_broker(
     Ok(())
 }
 
+/// Said when ending what the app started did not end the broker.
+const STILL_RUNNING: &str = "Windows let the app end only the start command, not the broker it \
+    started, so the broker is still running. Stop it as the broker's account, for example in \
+    Task Manager.";
+
 /// End a broker this app started. See `Owned::terminate` for what that does to its
 /// NAS sessions.
-pub fn stop(app: &AppHandle) -> Result<(), String> {
+pub async fn stop(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let result = {
+    let (result, only_its_start_command) = {
         let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if close_blocked(inner.phase, inner.stage) {
+            return Err("The broker is being updated. Stop it when the update has finished.".to_string());
+        }
         match inner.owned.take() {
-            None if inner.phase == Phase::Running => Err(
-                "This broker was not started by the app, so the app cannot stop it.".to_string(),
+            None if inner.phase == Phase::Running => (
+                Err("This broker was not started by the app, so the app cannot stop it.".to_string()),
+                false,
             ),
-            None => Ok(()),
+            None => (Ok(()), false),
             Some(owned) => {
+                let in_job = owned.in_job;
                 let ended = owned.terminate();
                 if ended.is_ok() {
+                    // A look at the broker taken before this saw it up: it must not
+                    // bring it back as one started outside the app.
+                    inner.generation += 1;
                     inner.phase = Phase::Stopped;
                     inner.stage = None;
                     inner.message.clear();
                     inner.attention = None;
                     inner.alerts.reset();
+                    (ended, !in_job)
                 } else {
                     inner.owned = Some(owned);
+                    (ended, false)
                 }
-                ended
             }
         }
     };
     if result.is_ok() {
         // Its page is gone with it.
-        if let Some(page) = app.get_webview(PAGE_LABEL) {
-            retire_page(&page);
-        }
+        retire(app);
+    }
+    if only_its_start_command && still_answers(&state).await {
+        // Windows would not hold the broker in the app's job, so ending the process the
+        // app started ended only the start script. Say so, rather than call it stopped
+        // and then find it again as a broker started elsewhere.
+        let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.generation += 1;
+        inner.phase = Phase::Running;
+        inner.message = STILL_RUNNING.to_string();
     }
     publish(app);
     result
 }
 
+/// Whether the broker still answers a few seconds after it was ended. Any answer
+/// counts, checked certificate or not: what is asked is only whether it is still there.
+async fn still_answers(state: &AppState) -> bool {
+    for _ in 0..10 {
+        if crate::monitor::health(&state.diagnostic_client, &state.config.broker_url).await.is_none() {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    true
+}
+
 #[tauri::command]
 pub async fn stop_broker(webview: Webview, app: AppHandle) -> Result<(), String> {
     require_main(&webview)?;
-    stop(&app)
+    stop(&app).await
 }
 
 pub fn spawn_stop(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = stop(&app);
+        let _ = stop(&app).await;
     });
 }
 
@@ -269,7 +318,7 @@ pub async fn prepare_update(webview: Webview, app: AppHandle) -> Result<(), Stri
             _ => {}
         }
     }
-    stop(&app)?;
+    stop(&app).await?;
     state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).update_pending = true;
     publish(&app);
     Ok(())
@@ -451,6 +500,13 @@ pub async fn open_broker(
 pub fn spawn_open(app: &AppHandle, path: &'static str) {
     crate::show_main(app);
     let _ = app.emit_to("main", "open-page", path);
+}
+
+/// Whether the window must wait before it closes (see `state::close_blocked`).
+pub fn close_must_wait(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    close_blocked(inner.phase, inner.stage)
 }
 
 /// Whether closing the window now would end a broker (see

@@ -77,6 +77,15 @@ pub struct Inner {
     pub level: Option<u32>,
     /// The next start first brings the broker's code to this app's version.
     pub update_pending: bool,
+    /// Raised by every start and stop. A look at the broker taken under an older value
+    /// is out of date: it may have seen a broker that has just been stopped.
+    pub generation: u64,
+}
+
+/// Whether the window must not close now: the broker's code is being updated, and
+/// ending that halfway can leave its checkout locked or half switched.
+pub fn close_blocked(phase: Phase, stage: Option<Stage>) -> bool {
+    phase == Phase::Starting && stage == Some(Stage::Updating)
 }
 
 pub struct AppState {
@@ -153,6 +162,7 @@ impl AppState {
                 windows_trusts: false,
                 level: None,
                 update_pending: false,
+                generation: 0,
             }),
         }
     }
@@ -206,6 +216,15 @@ mod tests {
         assert!(!close_needs_confirmation(Phase::Error, false, true));
         assert!(!close_needs_confirmation(Phase::Running, false, true));
         assert!(!close_needs_confirmation(Phase::Running, true, false));
+    }
+
+    #[test]
+    fn closing_waits_only_while_the_code_is_being_updated() {
+        assert!(close_blocked(Phase::Starting, Some(Stage::Updating)));
+        assert!(!close_blocked(Phase::Starting, Some(Stage::Launching)));
+        assert!(!close_blocked(Phase::Starting, Some(Stage::Waiting)));
+        assert!(!close_blocked(Phase::Running, None));
+        assert!(!close_blocked(Phase::Stopped, None));
     }
 
     #[test]
