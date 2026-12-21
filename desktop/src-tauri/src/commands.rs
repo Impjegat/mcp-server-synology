@@ -144,6 +144,7 @@ pub async fn start_broker(
         inner.phase = Phase::Starting;
         inner.stage = Some(if updating { Stage::Updating } else { Stage::Launching });
         inner.message.clear();
+        inner.not_answering = false;
         // The time the broker has to answer is counted from when it is launched, not
         // from here: an update comes first and takes as long as it takes.
         inner.starting_since = None;
