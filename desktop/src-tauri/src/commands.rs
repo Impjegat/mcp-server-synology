@@ -235,6 +235,11 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
             return Err("The broker is being updated. Stop it when the update has finished.".to_string());
         }
         match inner.owned.take() {
+            // A broker that outlived an earlier Stop: say that again, not that it was
+            // started elsewhere.
+            None if inner.phase == Phase::Running && inner.message == STILL_RUNNING => {
+                (Err(STILL_RUNNING.to_string()), false)
+            }
             None if inner.phase == Phase::Running => (
                 Err("This broker was not started by the app, so the app cannot stop it.".to_string()),
                 false,
