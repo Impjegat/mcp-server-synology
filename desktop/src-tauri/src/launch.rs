@@ -141,7 +141,7 @@ pub fn update_command_line(
     // `pip install -r` leaves what is already there alone and needs no network when
     // nothing is missing, so an update that adds no dependency costs nothing here.
     let pip = format!(
-        "\"{python}\" -m pip install --quiet --disable-pip-version-check -r \"{checkout}\\requirements.txt\""
+        "\"{python}\" -m pip install --quiet --no-input --disable-pip-version-check -r \"{checkout}\\requirements.txt\""
     );
     Ok(format!(
         "cmd.exe /d /s /c \"({git} fetch --quiet origin {commit} || exit {FETCH_FAILED}) && \
@@ -515,7 +515,7 @@ mod tests {
         .unwrap();
         let git = "\"C:\\Program Files\\Git\\cmd\\git.exe\" -c safe.directory=* -C \"C:\\SynologyBroker\\app\\mcp-server-synology\"";
         let pip = "\"C:\\SynologyBroker\\app\\venv\\Scripts\\python.exe\" -m pip install --quiet \
-                   --disable-pip-version-check -r \"C:\\SynologyBroker\\app\\mcp-server-synology\\requirements.txt\"";
+                   --no-input --disable-pip-version-check -r \"C:\\SynologyBroker\\app\\mcp-server-synology\\requirements.txt\"";
         assert_eq!(
             line,
             format!(
