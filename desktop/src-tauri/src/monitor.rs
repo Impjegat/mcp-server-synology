@@ -138,7 +138,7 @@ fn apply(
     // A start or a stop happened while this look was on its way: what it saw may be a
     // broker that has just been ended, which would otherwise be taken for one started
     // outside the app.
-    if inner.generation != generation {
+    if inner.generation != generation || inner.stop_check {
         return Outcome { stale: true, ..Outcome::default() };
     }
     let up = found != Probe::Down;
@@ -194,17 +194,23 @@ fn apply(
         Phase::Running => {
             if up {
                 inner.misses = 0;
-                if inner.message == NOT_ANSWERING {
+                if inner.not_answering {
+                    inner.not_answering = false;
                     inner.message.clear();
                 }
             } else {
                 inner.misses = inner.misses.saturating_add(1);
                 if inner.misses >= MISSES_BEFORE_STOPPED {
+                    // A start script that exits 0 and leaves the broker running elsewhere
+                    // has no live process here, so such a broker is still called
+                    // stopped after the misses (and found again once it answers).
                     if owned_alive(inner) {
                         // Slow, not gone (a long NAS call, say). Letting go of the process
                         // here would end it: its job ends what it holds when closed.
                         inner.message = NOT_ANSWERING.to_string();
+                        inner.not_answering = true;
                     } else {
+                        inner.not_answering = false;
                         inner.phase = Phase::Stopped;
                         inner.message = "The broker stopped by itself.".to_string();
                         inner.owned = None;
@@ -306,6 +312,8 @@ mod tests {
             level: None,
             update_pending: false,
             generation: 7,
+            stop_check: false,
+            not_answering: false,
         }
     }
 
@@ -358,6 +366,14 @@ mod tests {
         let outcome = apply(&mut state, UP, None, 8, URL, gone);
         assert!(!outcome.stale);
         assert_eq!(state.phase, Phase::Running);
+    }
+
+    #[test]
+    fn no_look_is_used_while_stop_checks_the_broker_ended() {
+        let mut state = inner(Phase::Stopped);
+        state.stop_check = true;
+        assert!(apply(&mut state, UP, None, 7, URL, gone).stale);
+        assert_eq!(state.phase, Phase::Stopped);
     }
 
     #[test]

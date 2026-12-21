@@ -80,6 +80,18 @@ pub struct Inner {
     /// Raised by every start and stop. A look at the broker taken under an older value
     /// is out of date: it may have seen a broker that has just been stopped.
     pub generation: u64,
+    /// Set while Stop waits to see whether the broker really ended: no look at the
+    /// broker is used until it knows.
+    pub stop_check: bool,
+    /// The message says a live broker this app started is not answering.
+    pub not_answering: bool,
+}
+
+impl Inner {
+    /// Every start and stop: looks at the broker already on their way are out of date.
+    pub fn bump(&mut self) {
+        self.generation += 1;
+    }
 }
 
 /// Whether the window must not close now: the broker's code is being updated, and
@@ -163,6 +175,8 @@ impl AppState {
                 level: None,
                 update_pending: false,
                 generation: 0,
+                stop_check: false,
+                not_answering: false,
             }),
         }
     }

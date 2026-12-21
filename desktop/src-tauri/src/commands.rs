@@ -135,7 +135,7 @@ pub async fn start_broker(
         }
         let updating = inner.update_pending;
         // Any look at the broker already on its way is from before this start.
-        inner.generation += 1;
+        inner.bump();
         inner.phase = Phase::Starting;
         inner.stage = Some(if updating { Stage::Updating } else { Stage::Launching });
         inner.message.clear();
@@ -240,12 +240,16 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
                 if ended.is_ok() {
                     // A look at the broker taken before this saw it up: it must not
                     // bring it back as one started outside the app.
-                    inner.generation += 1;
+                    inner.bump();
                     inner.phase = Phase::Stopped;
                     inner.stage = None;
                     inner.message.clear();
                     inner.attention = None;
                     inner.alerts.reset();
+                    inner.not_answering = false;
+                    // Until Stop knows whether the broker really ended, no look at it
+                    // is used: one could take it for a broker started elsewhere.
+                    inner.stop_check = !in_job;
                     (ended, !in_job)
                 } else {
                     inner.owned = Some(owned);
@@ -258,12 +262,20 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
         // Its page is gone with it.
         retire(app);
     }
-    if only_its_start_command && still_answers(&state).await {
+    let still_running = only_its_start_command && still_answers(&state).await;
+    if only_its_start_command {
+        // In one step with the result below, so no look slips in between.
+        let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.stop_check = false;
+        inner.bump();
+        if !still_running {
+            drop(inner);
+            publish(app);
+            return result;
+        }
         // Windows would not hold the broker in the app's job, so ending the process the
         // app started ended only the start script. Say so, rather than call it stopped
         // and then find it again as a broker started elsewhere.
-        let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.generation += 1;
         inner.phase = Phase::Running;
         inner.message = STILL_RUNNING.to_string();
         drop(inner);
