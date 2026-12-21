@@ -276,13 +276,14 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
     if only_its_start_command {
         // Clears `stop_check` however this ends, even if this task is dropped midway:
         // left set, it would refuse every start and every look at the broker.
-        let check = StopCheck(&state);
+        let check = StopCheck::new(&state);
         let still_running = still_answers(&state).await;
         // In one step with the result below, so no look slips in between.
         let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.stop_check = false;
         inner.bump();
-        std::mem::forget(check);
+        // Cleared just above, under the lock this guard would take again.
+        check.disarm();
         if !still_running {
             drop(inner);
             // Only now is it known to be gone, and its page with it.
@@ -304,12 +305,26 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
     result
 }
 
-/// Clears `Inner::stop_check` when dropped.
-struct StopCheck<'a>(&'a AppState);
+/// Clears `Inner::stop_check` when dropped, unless disarmed.
+struct StopCheck<'a>(Option<&'a AppState>);
+
+impl<'a> StopCheck<'a> {
+    fn new(state: &'a AppState) -> Self {
+        StopCheck(Some(state))
+    }
+
+    /// For when the flag was cleared by hand, with the lock held: dropping this then
+    /// does nothing, so it never waits on that lock.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for StopCheck<'_> {
     fn drop(&mut self) {
-        self.0.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stop_check = false;
+        if let Some(state) = self.0 {
+            state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stop_check = false;
+        }
     }
 }
 

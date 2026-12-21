@@ -59,8 +59,11 @@ pub fn note(text: &str) {
 
 fn write(entry: &str) {
     let Some(path) = path() else { return };
-    if fs::metadata(&path).map(|m| m.len() > LIMIT).unwrap_or(false) {
-        let _ = fs::rename(&path, path.with_file_name("page-log.old.txt"));
+    if fs::metadata(&path).map(|m| m.len() > LIMIT).unwrap_or(false)
+        && fs::rename(&path, path.with_file_name("page-log.old.txt")).is_err()
+    {
+        // Could not keep the old one: start again anyway, so the log never grows.
+        let _ = fs::remove_file(&path);
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(entry.as_bytes());
