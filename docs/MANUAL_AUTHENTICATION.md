@@ -312,6 +312,7 @@ What the AI reports, and what it means:
 | Code | Meaning | What to do |
 |---|---|---|
 | `AUTHENTICATION_REQUIRED` | The NAS has no session | Sign in on the private page |
+| `SESSION_STILL_ACTIVE` | The NAS refused one request as if signed out, but the sign-in still works and was kept; that request did nothing | Do not sign in again. If the same request keeps failing this way, it is a fault in the server: look at the broker's log |
 | `AUTHORIZATION_DENIED` | The policy does not allow that tool, NAS or folder | Check the client's entry; this is by design |
 | `BROKER_UNAVAILABLE` | The adapter cannot reach the broker | Is it running? Is `broker_url` right? Is the port reachable from here? |
 | `BROKER_TIMEOUT` | The broker did not answer in time | Check the broker and the network; long searches are bounded |

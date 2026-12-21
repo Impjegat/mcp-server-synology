@@ -11,6 +11,7 @@ import threading
 import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import requests
 
@@ -149,6 +150,20 @@ class SynologyFileStation:
         if self.syno_token:
             headers["X-SYNO-TOKEN"] = self.syno_token
         return headers
+
+    def _upload_url(self, api: str, version: str, method: str) -> str:
+        """The address of an upload, with the API and the session in its query.
+
+        DSM reads the session of an upload from the address, before the body:
+        with `_sid` only in the multipart body it answers 119 ("SID not found")
+        to a session that is fine, and the broker then ends a good sign-in. Its
+        own web page and the common Synology libraries send it here too. Every
+        error raised from an upload is redacted, as for the GETs, which carry
+        `_sid` in their address in the same way."""
+        query = urlencode(
+            {"api": api, "version": version, "method": method, "_sid": self.session_id}
+        )
+        return f"{self.api_url}?{query}"
 
     def _redact(self, message: str) -> str:
         """Redact this instance's live secrets from an error message."""
@@ -344,24 +359,15 @@ class SynologyFileStation:
         self, api: str, version: str, method: str, files: Dict[str, Any], **params
     ) -> Dict[str, Any]:
         """Make an upload request to Synology API."""
-        request_params = {
-            "api": api,
-            "version": version,
-            "method": method,
-            "_sid": self.session_id,
-            **params,
-        }
-
         # Multipart upload — let requests set Content-Type with the boundary;
         # we only thread the X-SYNO-TOKEN header (no charset override here).
-        # `_sid` and the other API params go in `data=` (regular multipart
-        # form fields, sent alongside `files=`), not `params=` — `params=`
-        # would put them in the URL query string even though this is a POST.
+        # The API and the session go in the address (see `_upload_url`); the
+        # upload's own fields go in the body, before the file.
         upload_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
         try:
             response = requests.post(
-                self.api_url,
-                data=request_params,
+                self._upload_url(api, version, method),
+                data=params,
                 files=files,
                 headers=upload_headers,
                 verify=self.verify_ssl,
@@ -749,18 +755,13 @@ class SynologyFileStation:
             # Use context manager for session to prevent resource leak
             with requests.Session() as session:
                 with open(temp_file_path, "rb") as payload:
-                    # `api`/`version`/`method`/`_sid` go in the multipart form
-                    # body (data=), not the URL — putting `_sid` in the URL
-                    # query string would leak the session id into any log or
-                    # exception text that captures the request URL, even
-                    # though this is a POST.
+                    # The API and the session go in the address, where DSM
+                    # reads them for an upload (see `_upload_url`); with `_sid`
+                    # only in the body DSM answers 119 and the broker ends a
+                    # good sign-in. The upload's own fields go in the body.
                     files = {"file": (filename, payload, "text/plain")}
 
                     data = {
-                        "api": "SYNO.FileStation.Upload",
-                        "version": "2",
-                        "method": "upload",
-                        "_sid": self.session_id,
                         "path": directory,
                         "create_parents": "true",
                         "overwrite": str(overwrite).lower(),
@@ -771,7 +772,7 @@ class SynologyFileStation:
                     upload_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
                     try:
                         response = session.post(
-                            self.api_url,
+                            self._upload_url("SYNO.FileStation.Upload", "2", "upload"),
                             files=files,
                             data=data,
                             headers=upload_headers,

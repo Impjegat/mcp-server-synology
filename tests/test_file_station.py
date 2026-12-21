@@ -273,10 +273,11 @@ def test_filestation_url_construction():
 # ---------------------------------------------------------------------------
 
 
-def test_create_file_upload_does_not_put_session_id_in_url():
-    """create_file()'s upload request must carry `_sid` in the multipart form
-    body, not the URL — a `params=`/hand-built-URL bug would leak the
-    session id into the query string even though the request is a POST."""
+def test_create_file_upload_puts_session_id_in_the_url_only():
+    """create_file()'s upload carries `_sid` in its address, where DSM reads it
+    for an upload (with it only in the body, DSM answered 119 to a working
+    session and the broker ended the sign-in: see tests/test_upload_session.py).
+    It is not repeated in the body, and errors are redacted as for the GETs."""
     from filestation.synology_filestation import SynologyFileStation
 
     fs = SynologyFileStation("https://nas.example.test:5001", "LIVE_SID_create")
@@ -295,9 +296,10 @@ def test_create_file_upload_does_not_put_session_id_in_url():
         assert mock_session.post.called
         call = mock_session.post.call_args
         url = call.args[0] if call.args else call.kwargs.get("url")
-        assert "LIVE_SID_create" not in url
-        assert "?" not in url
-        assert call.kwargs["data"]["_sid"] == "LIVE_SID_create"
+        assert "_sid=LIVE_SID_create" in url
+        assert "api=SYNO.FileStation.Upload" in url
+        assert "_sid" not in call.kwargs["data"]
+        assert "LIVE_SID_create" not in str(call.kwargs["data"])
 
 
 def test_make_request_redacts_session_id_from_network_error():
