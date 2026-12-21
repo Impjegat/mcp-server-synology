@@ -295,14 +295,18 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
 
 /// Whether the broker still answers a few seconds after it was ended. Any answer
 /// counts, checked certificate or not: what is asked is only whether it is still there.
+/// Five seconds at most in all, however slow each look is: Start waits on this.
 async fn still_answers(state: &AppState) -> bool {
-    for _ in 0..10 {
-        if crate::monitor::health(&state.diagnostic_client, &state.config.broker_url).await.is_none() {
-            return false;
+    let looking = async {
+        loop {
+            if crate::monitor::health(&state.diagnostic_client, &state.config.broker_url).await.is_none() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    true
+    };
+    // Still answering, or too slow to tell, after five seconds: it is still there.
+    tokio::time::timeout(Duration::from_secs(5), looking).await.unwrap_or(true)
 }
 
 #[tauri::command]
