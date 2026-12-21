@@ -624,4 +624,5 @@ _LEVEL_1_ROUTES = {
     "GET /static/settings.js",
     "GET /static/passkeys.js",
 }
-ROUTES_AT_LEVEL = {1: _LEVEL_1_ROUTES, 2: _LEVEL_1_ROUTES}
+# Level 3 added no route: it marks the fix for a file save ending a sign-in.
+ROUTES_AT_LEVEL = {1: _LEVEL_1_ROUTES, 2: _LEVEL_1_ROUTES, 3: _LEVEL_1_ROUTES}

@@ -36,8 +36,9 @@ pub enum Stage {
 pub const START_DEADLINE_SECONDS: u64 = 60;
 
 /// The lowest `level` (what the broker's `/healthz` reports) whose private page has
-/// everything this app opens and reads. A broker that reports less, or none, is older.
-pub const REQUIRED_LEVEL: u32 = 2;
+/// everything this app opens and reads, and none of the faults a later level fixed
+/// (3: a file save ended a working sign-in). A broker that reports less, or none, is older.
+pub const REQUIRED_LEVEL: u32 = 3;
 
 /// The commit this app was built from: the broker version "Update Broker" fetches.
 pub const BROKER_COMMIT: &str = env!("BROKER_COMMIT");

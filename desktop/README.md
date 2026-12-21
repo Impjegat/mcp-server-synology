@@ -70,7 +70,7 @@ certutil -user -delstore Root "Name of your broker CA"
 
 The broker's code lives in a folder that only the broker's account can write, so an AI tool running as you cannot change it. The app can update it because you type that account's password.
 
-The broker says how new it is (`level` in `/healthz`). When that is less than this app needs (level 2: the Clients page, and pages that suit the one-window app), the window says *This broker is an older version*, greys out the pages the broker lacks, and offers **Update Broker**. Pressing it stops the broker and returns to the password box, whose button now reads **Update and Start Broker**. With the password, the app runs one line as the broker's account, hidden, and then starts the broker as usual:
+The broker says how new it is (`level` in `/healthz`). When that is less than this app needs (level 3: the Clients page, pages that suit the one-window app, and the fix that stops a file save from ending a sign-in), the window says *This broker is an older version*, greys out the pages the broker lacks, and offers **Update Broker**. Pressing it stops the broker and returns to the password box, whose button now reads **Update and Start Broker**. With the password, the app runs one line as the broker's account, hidden, and then starts the broker as usual:
 
 ```text
 git -C <broker_checkout> fetch origin <commit>   and then   git -C <broker_checkout> checkout --detach <commit>
