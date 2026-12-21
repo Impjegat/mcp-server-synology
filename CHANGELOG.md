@@ -9,7 +9,7 @@
 - **After the broker stops on its own, the next start shows a fresh sign-in** instead of the old broker's last page.
 - **The desktop app's window, and Stop, wait while Update Broker runs** (at most 3 minutes), because ending git halfway could leave the broker's checkout locked.
 - **Stop checks that the broker really ended** when Windows would not hold it in the app's job, and says so if only its start script did.
-- **The desktop app keeps a short page log** (`synology-broker-data/page-log.txt`): the paths the broker's page moves to (without query), its titles (fixed words such as *Sign in* or *Clients*), its loads and where the app places it, to find why the window sometimes stays on the passkey step. Nothing typed into the page is seen; it starts again past 256 KB.
+- **The desktop app keeps a short page log** (`synology-broker-data/page-log.txt`): the paths the broker's page moves to (without query), its titles (the broker's pages use fixed names such as *Sign in* or *Clients*; an error page's own title is logged as it is), its loads and where the app places it, to find why the window sometimes stays on the passkey step. Nothing typed into the page is seen; it starts again past 256 KB.
 - **Update Broker installs the new code's `requirements.txt`** into the broker's venv (new setting `broker_python`), so a new dependency no longer leaves a broker that cannot start.
 - **The desktop app offers Update Broker to a broker that has that fault.** The broker's private-page level is now 3 and the app requires 3. No page changed; a level 2 broker is now called older, so the app updates it to the commit the app was built from.
 

@@ -3,8 +3,10 @@
 //! the app, to find out why the window sometimes stays on the passkey step.
 //!
 //! No secret is meant to go in: a path is written as its first part only (a login page's
-//! path carries a request id, which is left out), and a title is one of the broker's
-//! fixed page names. Nothing typed into the page is ever seen by the app.
+//! path carries a request id, which is left out). A title is written as the page set it:
+//! the broker's own pages use fixed names (Sign in, Clients, Settings, Log, ...), and any
+//! other page shown (a browser error page, say) has its own. Nothing typed into the page
+//! is ever seen by the app.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

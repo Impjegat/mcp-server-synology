@@ -264,18 +264,24 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
             }
         }
     };
-    if result.is_ok() {
+    if result.is_ok() && !only_its_start_command {
         // Its page is gone with it.
         retire(app);
     }
-    let still_running = only_its_start_command && still_answers(&state).await;
     if only_its_start_command {
+        // Clears `stop_check` however this ends, even if this task is dropped midway:
+        // left set, it would refuse every start and every look at the broker.
+        let check = StopCheck(&state);
+        let still_running = still_answers(&state).await;
         // In one step with the result below, so no look slips in between.
         let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.stop_check = false;
         inner.bump();
+        std::mem::forget(check);
         if !still_running {
             drop(inner);
+            // Only now is it known to be gone, and its page with it.
+            retire(app);
             publish(app);
             return result;
         }
@@ -291,6 +297,15 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
     }
     publish(app);
     result
+}
+
+/// Clears `Inner::stop_check` when dropped.
+struct StopCheck<'a>(&'a AppState);
+
+impl Drop for StopCheck<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stop_check = false;
+    }
 }
 
 /// Whether the broker still answers a few seconds after it was ended. Any answer
