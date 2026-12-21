@@ -201,6 +201,8 @@ mod tests {
             r"C:\\a!b\\python.exe",
             r"C:\\a^b\\python.exe",
             r"C:\\a|b\\python.exe",
+            r"\\\\host\\share\\python.exe",
+            r"C:\\venv\\Scripts\\calc.exe",
         ] {
             let text = format!(r#"{{"broker_python":"{bad}"}}"#);
             assert!(Config::parse(&text).is_err(), "{bad} was accepted");

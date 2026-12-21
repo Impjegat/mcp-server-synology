@@ -128,9 +128,17 @@ pub fn update_command_line(
         return Err("The path to git contains a character that is not allowed.".to_string());
     }
     let python = python.trim();
-    if !plain_path(python) || !Path::new(python).is_absolute() {
+    // A program on a drive of this PC, called python.exe: not a share elsewhere, and not
+    // some other program this line would run as the broker's account.
+    let bytes = python.as_bytes();
+    let on_a_drive = bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
+    let named_python = Path::new(python)
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("python.exe"));
+    if !plain_path(python) || !Path::new(python).is_absolute() || !on_a_drive || !named_python {
         return Err(
-            "broker_python must be a full path with none of these characters: \" % & | < > ^ !"
+            "broker_python must be the full path of a python.exe on a drive of this PC, with none \
+             of these characters: \" % & | < > ^ !"
                 .to_string(),
         );
     }
@@ -753,7 +761,7 @@ mod tests {
         #[test]
         fn a_python_that_cannot_install_is_its_own_failure_after_the_switch() {
             let Some((scratch, checkout, _, second)) = scene("no python") else { return };
-            let missing = scratch.0.join("no such python.exe");
+            let missing = scratch.0.join("no such venv").join("python.exe");
             let line =
                 update_command_line(&find_git(), checkout.to_str().unwrap(), &second, missing.to_str().unwrap())
                     .unwrap();

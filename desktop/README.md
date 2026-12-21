@@ -54,7 +54,7 @@ Optional, `synology-broker-app.json` beside the `.exe`. Everything has a default
 - `broker_url` must be `https` on this computer.
 - `ca_file` is the **public** certificate of the CA that signed the broker's certificate: the same file your adapter calls `ca_file`. It must hold that one certificate and no other: a bundle of several is refused, because this is the certificate **Trust certificate** offers to Windows and which one that is must not depend on the order of a file. See [The broker's certificate](#the-brokers-certificate). Leave it out if Windows already trusts the broker's certificate.
 - `broker_checkout` is the folder that holds the broker's code as a git checkout. It must be a full path, and it is refused if it holds a character a command line could misread (`" % & | < > ^ !`).
-- `broker_python` is the broker's own Python, in its virtual environment: **Update Broker** installs the new code's requirements with it. The same rules as `broker_checkout` apply.
+- `broker_python` is the broker's own Python, in its virtual environment: **Update Broker** installs the new code's requirements with it (`pip install --no-input`, so it never waits for an answer). It must be a `python.exe` on a drive of this PC (not a share), and the same character rules as `broker_checkout` apply.
 - An unknown or invalid setting is an error shown in the window, not ignored, because this file decides which account your password is used for.
 
 ## The broker's certificate
