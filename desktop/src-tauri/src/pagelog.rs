@@ -11,13 +11,18 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Past this size the log starts again, keeping the previous one as `page-log.old.txt`.
 const LIMIT: u64 = 256 * 1024;
 
-static WRITING: Mutex<()> = Mutex::new(());
+/// Lines waiting to be written. Past this many a line is dropped rather than waited for.
+const QUEUE: usize = 256;
+
+/// The one thread that writes, so a slow disk never holds up the page or `PAGE_LOCK`.
+static WRITER: OnceLock<Mutex<SyncSender<String>>> = OnceLock::new();
 
 fn path() -> Option<PathBuf> {
     Some(crate::data_dir()?.join("page-log.txt"))
@@ -36,16 +41,29 @@ fn line(millis: u128, text: &str) -> String {
     format!("{h:02}:{m:02}:{s:02}.{:03} UTC  {clean}\n", millis % 1000)
 }
 
-/// Add a line. A log that cannot be written is left alone: it must never stop the app.
+/// Add a line. It is handed to the writing thread and never waited for; a log that
+/// cannot be written is left alone: it must never stop the app.
 pub fn note(text: &str) {
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let writer = WRITER.get_or_init(|| {
+        let (send, receive) = sync_channel::<String>(QUEUE);
+        let _ = std::thread::Builder::new().name("page-log".into()).spawn(move || {
+            for entry in receive {
+                write(&entry);
+            }
+        });
+        Mutex::new(send)
+    });
+    let _ = writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).try_send(line(millis, text));
+}
+
+fn write(entry: &str) {
     let Some(path) = path() else { return };
-    let _guard = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if fs::metadata(&path).map(|m| m.len() > LIMIT).unwrap_or(false) {
         let _ = fs::rename(&path, path.with_file_name("page-log.old.txt"));
     }
-    let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = file.write_all(line(millis, text).as_bytes());
+        let _ = file.write_all(entry.as_bytes());
     }
 }
 
