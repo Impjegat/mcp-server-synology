@@ -27,28 +27,25 @@ def make_response(request, status, *, headers=None, body=b""):
     return response
 
 
+def request_fields(request):
+    """Every query and form field of a request (URL-encoded or multipart), as a
+    dict of single values. A multipart file part is left out."""
+    fields = {key: values[0] for key, values in parse_qs(urlsplit(request.url).query).items()}
+    body = request.body
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else (body or "")
+    if request.headers.get("Content-Type", "").startswith("multipart/"):
+        for name, value in re.findall(r'name="([^"]*)"\r\n\r\n([^\r]*)', text):
+            fields[name] = value
+    else:
+        fields.update({key: values[0] for key, values in parse_qs(text).items()})
+    return fields
+
+
 def api_and_method(request):
     """The DSM `api` and `method` of a request, from its query, its form body or
     its multipart body."""
-    fields = parse_qs(urlsplit(request.url).query)
-    body = request.body
-    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else (body or "")
-    if 'name="api"' in text:
-        api = re.search(r'name="api"\r\n\r\n([^\r]*)', text)
-        method = re.search(r'name="method"\r\n\r\n([^\r]*)', text)
-        return (api.group(1) if api else "", method.group(1) if method else "")
-    fields.update(parse_qs(text))
-    return (fields.get("api", [""])[0], fields.get("method", [""])[0])
-
-
-def request_fields(request):
-    """Every form or query field of a request, as a dict of single values."""
-    fields = parse_qs(urlsplit(request.url).query)
-    body = request.body
-    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else (body or "")
-    if 'name="api"' not in text:
-        fields.update(parse_qs(text))
-    return {key: values[0] for key, values in fields.items()}
+    fields = request_fields(request)
+    return (fields.get("api", ""), fields.get("method", ""))
 
 
 def dsm_error(code):
@@ -100,6 +97,8 @@ class ScriptedNas:
                 "url": request.url,
                 "key": key,
                 "fields": request_fields(request),
+                "query": {k: v[0] for k, v in parse_qs(urlsplit(request.url).query).items()},
+                "body": request.body,
                 "headers": dict(request.headers),
             }
         )

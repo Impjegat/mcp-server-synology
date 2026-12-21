@@ -40,6 +40,19 @@ _SESSION_RENEWED_MESSAGE = (
 )
 
 
+SESSION_STILL_ACTIVE = "SESSION_STILL_ACTIVE"
+
+# For a request the NAS refused as if the session were gone while a check made
+# straight after shows it still works: the sign-in is kept, and nothing that
+# request asked for was done.
+SESSION_STILL_ACTIVE_MESSAGE = (
+    f"{SESSION_STILL_ACTIVE}: the NAS refused this request as if nobody were signed in, "
+    "but the sign-in still works, so it was kept. Nothing this request asked for was done. "
+    "Do not ask the user to sign in again; if the same request fails this way again, "
+    "report it as a fault in this server."
+)
+
+
 def is_session_lost(code: Any) -> bool:
     """Whether a DSM error `code` (an int, or the string form some APIs use)
     says the session no longer exists."""

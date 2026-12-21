@@ -23,6 +23,7 @@ from auth import SynologyAuth, iter_all_secrets, request_secrets
 from broker.bridge import SessionBridge
 from broker.errors import (
     AUTHORIZATION_DENIED,
+    SESSION_STILL_ACTIVE_MESSAGE,
     AuthenticationRequired,
     AuthorizationDenied,
     SessionRenewedNotRepeated,
@@ -36,6 +37,7 @@ from health import SynologyHealth
 from nfs import SynologyNFS
 from usermanagement import SynologyUserManager
 from utils.redact import redact
+from utils.synology_api import SynologyAPIClient
 
 # Container Manager tool suffixes (paired with the "synology_container_"
 # prefix) that are read-only/monitoring-shaped: listing, inspecting, logs,
@@ -473,6 +475,38 @@ class SynologyMCPServer:
                 self.install_session(
                     base_url, view.session_id, view.syno_token, generation=view.generation
                 )
+
+    # A read every File Station user may make, and one that needs a session:
+    # the check that a session the NAS just refused is really gone.
+    _SESSION_CHECK = ("SYNO.FileStation.Info", "get", 2)
+
+    def _session_still_works(self, arguments: dict) -> bool:
+        """After a request was refused as if signed out: whether the session
+        behind it still works, by one read made with it now.
+
+        Only a successful read counts. A refusal, a lost session, a redirect or
+        a network failure all leave the answer at "gone", which is what it was
+        before this check existed. With no session held there is nothing to
+        check (that is the ordinary "nobody has signed in")."""
+        try:
+            base_url = self._get_base_url(arguments)
+        except Exception:
+            return False
+        session_id = self.sessions.get(base_url)
+        if not session_id:
+            return False
+        api, method, version = self._SESSION_CHECK
+        client = SynologyAPIClient(
+            base_url,
+            session_id,
+            verify_ssl=config.verify_ssl,
+            syno_token=self.syno_tokens.get(base_url),
+        )
+        try:
+            result = client.request(api, method, version)
+        except Exception:
+            return False
+        return result.get("success") is True
 
     def _session_lost(self, arguments: dict) -> None:
         """The NAS said the session behind this call is gone. Forget it here,
@@ -989,6 +1023,16 @@ class SynologyMCPServer:
             # a stable, value-free message, not a stack trace. A session the
             # NAS no longer knows is forgotten, so the next call asks for a
             # new sign-in instead of failing the same way again.
+            if self._session_still_works(arguments):
+                # One request was refused as if signed out while the session
+                # is fine (an upload that DSM could not match to it did this):
+                # ending the owner's sign-in for that would make every later
+                # call fail until they sign in again, for nothing.
+                logger.warning(
+                    f"Tool {name}: the NAS refused it as if signed out, but the "
+                    "session still works and was kept"
+                )
+                return self._error_result(SESSION_STILL_ACTIVE_MESSAGE)
             logger.info(f"Tool {name} needs authentication")
             self._session_lost(arguments)
             return self._error_result(str(e))

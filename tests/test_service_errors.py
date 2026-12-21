@@ -322,6 +322,8 @@ class TestThroughTheBroker:
             {
                 TASK_LIST: [dsm_error(104), dsm_error(119)],
                 STATISTICS: dsm_error(101),
+                # The broker's check before it ends a sign-in finds it gone too.
+                ("SYNO.FileStation.Info", "get"): dsm_error(119),
             }
         ).install(monkeypatch)
 
