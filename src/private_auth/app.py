@@ -74,7 +74,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      has that fault.
 #   4: The passkey prompt goes straight to the fingerprint for a passkey on this device.
 #      No new page; raised so the app offers Update Broker for it.
-PRIVATE_PAGE_LEVEL = 4
+#   5: The log leaves out successful routine requests and masks sign-in ids, as it was
+#      meant to. No new page; raised so the app offers Update Broker for it.
+PRIVATE_PAGE_LEVEL = 5
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This

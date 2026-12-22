@@ -5,6 +5,7 @@ reused): the same owner-session, Origin and CSRF rules apply, and what they show
 or accept must never include a credential or a session value.
 """
 
+import io
 import logging
 import re
 
@@ -27,6 +28,7 @@ from tests.test_private_app import (
     csrf,
     sign_in,
 )
+from utils.redact import RedactingFilter
 
 OK = {"ok": True, "sid": "SID-FROM-WORKER", "synotoken": "TOK-FROM-WORKER"}
 WRONG_PASSWORD = {"ok": False, "code": "400"}
@@ -516,14 +518,17 @@ class TestLogBuffer:
     @staticmethod
     def _access_lines(*targets):
         """What the ring buffer keeps of uvicorn access lines for these request targets,
-        logged the way uvicorn logs them: (client, method, target, HTTP version, status)."""
+        logged the way uvicorn logs them: (client, method, target, HTTP version, status).
+        A target may come with a status of its own; otherwise it is 200."""
         handler = RingLogHandler()
         logger = logging.getLogger("uvicorn.access")
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
         try:
-            for client, target in targets:
-                logger.info('%s - "%s %s HTTP/%s" %d', client, "GET", target, "1.1", 200)
+            for client, target, *status in targets:
+                logger.info(
+                    '%s - "%s %s HTTP/%s" %d', client, "GET", target, "1.1", *(status or [200])
+                )
         finally:
             logger.removeHandler(handler)
         return handler.lines()
@@ -531,13 +536,54 @@ class TestLogBuffer:
     def test_requests_the_app_makes_by_itself_are_left_out(self):
         kept = self._access_lines(
             ("127.0.0.1:50001", "/attention"),
+            ("127.0.0.1:50001", "/api/log"),
             ("127.0.0.1:50001", "/api/state"),
             ("127.0.0.1:50001", "/api/state?x=1"),
             ("127.0.0.1:50001", "/healthz"),
             ("127.0.0.1:50001", "/static/app.css"),
+            ("127.0.0.1:50001", "/static/app.css", 304),
             ("127.0.0.1:50001", "/disconnect"),
         )
         assert len(kept) == 1 and "/disconnect" in kept[0]
+
+    def test_a_routine_request_that_fails_is_kept(self):
+        kept = self._access_lines(
+            ("127.0.0.1:50001", "/api/log", 401),
+            ("127.0.0.1:50001", "/attention", 400),
+            ("127.0.0.1:50001", "/healthz", 500),
+            ("127.0.0.1:50001", "/readyz", 503),
+        )
+        assert [line.split()[-1] for line in kept] == ["401", "400", "500", "503"]
+
+    def test_it_works_behind_the_redacting_handler_the_broker_really_has(self):
+        """The terminal's handler comes first, and its redacting filter turns the shared
+        record into finished text with no args before the ring buffer sees it."""
+        root, access = logging.getLogger(), logging.getLogger("uvicorn.access")
+        existing = logging.StreamHandler(io.StringIO())
+        existing.setFormatter(logging.Formatter("%(message)s"))
+        existing.addFilter(RedactingFilter(lambda: ["LIVE-SECRET"]))
+        before = list(root.handlers)
+        root.handlers[:] = [existing]
+        access.setLevel(logging.INFO)
+        try:
+            handler = attach()
+            for target, status in (
+                ("/healthz", 200),
+                ("/attention", 200),
+                ("/api/log", 200),
+                ("/readyz", 503),
+                ("/login/SECRET-ID_1", 200),
+                ("/disconnect?x=LIVE-SECRET", 303),
+            ):
+                access.info('%s - "%s %s HTTP/%s" %d', "[::1]:5", "GET", target, "1.1", status)
+        finally:
+            root.handlers[:] = before
+
+        lines = handler.lines()
+        assert len(lines) == 3
+        assert '"GET /readyz HTTP/1.1" 503' in lines[0]
+        assert '"GET /login/*** HTTP/1.1" 200' in lines[1]
+        assert "/disconnect" in lines[2] and "LIVE-SECRET" not in lines[2]
 
     def test_only_the_path_decides_not_a_query_string_or_the_rest_of_the_line(self):
         kept = self._access_lines(
@@ -591,7 +637,7 @@ class TestLogBuffer:
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
         try:
-            logger.info('127.0.0.1 - "GET /attention HTTP/1.1" 200')  # a finished string
+            logger.info("GET /attention 200")
         finally:
             logger.removeHandler(handler)
         assert len(handler.lines()) == 1
