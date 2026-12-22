@@ -67,6 +67,9 @@ class StoredCredential:
     sign_count: int
     label: str
     created: str
+    # Whether the browser last reached it on its own device (Windows Hello, or a password
+    # manager Windows knows) and not on a phone or a security key. False until it has.
+    on_device: bool = False
 
 
 class OwnerStore:
@@ -126,6 +129,7 @@ class OwnerStore:
                     int(c["sign_count"]),
                     c.get("label", ""),
                     c.get("created", ""),
+                    c.get("on_device") is True,
                 )
                 for c in self._read()["credentials"]
             ]
@@ -146,12 +150,18 @@ class OwnerStore:
             )
             self._write(data)
 
-    def update_sign_count(self, credential_id: bytes, sign_count: int) -> None:
+    def update_sign_count(
+        self, credential_id: bytes, sign_count: int, *, on_device: Optional[bool] = None
+    ) -> None:
+        """Record a use of the passkey. `on_device` is where it was reached this time;
+        None (the browser did not say) keeps what is known."""
         with self._lock:
             data = self._read()
             for entry in data["credentials"]:
                 if entry["id"] == _b64(credential_id):
                     entry["sign_count"] = sign_count
+                    if on_device is not None:
+                        entry["on_device"] = on_device
             self._write(data)
 
     def remove_credential(self, credential_id_b64: str) -> bool:
@@ -339,6 +349,7 @@ class PasskeyOwnerAuth:
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
         from webauthn import generate_authentication_options, options_to_json
         from webauthn.helpers.structs import (
+            AuthenticatorTransport,
             PublicKeyCredentialDescriptor,
             UserVerificationRequirement,
         )
@@ -348,8 +359,15 @@ class PasskeyOwnerAuth:
             return None
         options = generate_authentication_options(
             rp_id=self._rp_id,
+            # Saying that a passkey is on this device lets Windows go straight to the
+            # fingerprint. Without it, a phone or a security key could hold it too, and
+            # Windows first shows a "Sign in with a passkey" step to choose.
             allow_credentials=[
-                PublicKeyCredentialDescriptor(id=c.credential_id) for c in credentials
+                PublicKeyCredentialDescriptor(
+                    id=c.credential_id,
+                    transports=[AuthenticatorTransport.INTERNAL] if c.on_device else None,
+                )
+                for c in credentials
             ],
             user_verification=UserVerificationRequirement.REQUIRED,
         )
@@ -399,7 +417,13 @@ class PasskeyOwnerAuth:
             )
         except Exception:
             return False
-        self._store.update_sign_count(stored.credential_id, verified.new_sign_count)
+        # Only a hint for the next prompt, never part of the proof.
+        on_device = {"platform": True, "cross-platform": False}.get(
+            str(credential.get("authenticatorAttachment"))
+        )
+        self._store.update_sign_count(
+            stored.credential_id, verified.new_sign_count, on_device=on_device
+        )
         return True
 
     # -- enrolling a passkey ------------------------------------------------
