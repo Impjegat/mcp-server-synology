@@ -195,7 +195,7 @@ class TestPage:
         assert not re.search(r"<script(?![^>]*\bsrc=)", page)
         assert "style=" not in page and " onclick=" not in page
         assert "http://" not in script.text and "https://" not in script.text
-        assert "/api/settings/begin" in script.text and "b64.toBuf" in script.text
+        assert "/api/settings/begin" in script.text and "askPasskey(" in script.text
 
     @pytest.mark.asyncio
     async def test_posting_the_form_without_the_script_changes_nothing(self, rig):

@@ -211,6 +211,49 @@ class TestSigningIn:
         assert options["rpId"] == RP_ID
 
     @pytest.mark.asyncio
+    async def test_a_passkey_reached_on_this_device_is_asked_for_there_next_time(
+        self, world, enrolled
+    ):
+        """Windows skips its "Sign in with a passkey" step only if the options say the
+        passkey is on the device. That is learned from a sign-in that worked, follows the
+        latest one, and is left alone by a browser that does not say."""
+
+        async def offered(http):
+            begun = (await http.post("/auth/begin", headers=HEADERS, json={})).json()
+            return begun, begun["options"]["allowCredentials"][0].get("transports")
+
+        seen = []
+        async with world.client() as http:
+            for attachment in ("platform", None, "cross-platform", "platform"):
+                begun, before = await offered(http)
+                seen.append(before)
+                credential = world.device.get(begun["options"])
+                credential["authenticatorAttachment"] = attachment
+                done = await http.post(
+                    "/auth/finish",
+                    headers=HEADERS,
+                    json={"state": begun["state"], "credential": credential},
+                )
+                assert done.status_code == 200
+            seen.append((await offered(http))[1])
+
+        assert seen == [None, ["internal"], ["internal"], None, ["internal"]]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_sign_in_teaches_nothing_about_the_passkey(self, world, enrolled):
+        async with world.client() as http:
+            begun = (await http.post("/auth/begin", headers=HEADERS, json={})).json()
+            credential = world.device.get(begun["options"], origin="https://evil.test")
+            credential["authenticatorAttachment"] = "platform"
+            done = await http.post(
+                "/auth/finish",
+                headers=HEADERS,
+                json={"state": begun["state"], "credential": credential},
+            )
+        assert done.status_code == 401
+        assert world.store.credentials()[0].on_device is False
+
+    @pytest.mark.asyncio
     async def test_sign_in_is_not_offered_until_a_passkey_exists(self, world):
         async with world.client() as http:
             begun = await http.post("/auth/begin", headers=HEADERS, json={})

@@ -72,7 +72,9 @@ MAX_JSON_BYTES = 64 * 1024
 #   3: No new page. A file save (create_file) no longer ends a working sign-in
 #      (PR #39). Raised so the app offers Update Broker to a level 2 broker, which
 #      has that fault.
-PRIVATE_PAGE_LEVEL = 3
+#   4: The passkey prompt goes straight to the fingerprint for a passkey on this device.
+#      No new page; raised so the app offers Update Broker for it.
+PRIVATE_PAGE_LEVEL = 4
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -441,7 +443,7 @@ _LOGIN_ALL_JS = """
 
 # Saves settings in two steps: the server checks the change and says what it would do
 # and asks for a passkey bound to exactly that change; only the passkey's answer lets
-# the server apply it. `b64` is the base64url helper that passkey.js defines.
+# the server apply it. `askPasskey` is the helper that passkey.js defines.
 _SETTINGS_JS = """
 (function(){
   const form = document.getElementById('settings');
@@ -496,19 +498,10 @@ _SETTINGS_JS = """
       if(!begun.data.ok){say(begun.data.message || 'The change was not accepted.', true); return;}
       if(!begun.data.changes.length){say('Nothing has changed.', false); return;}
       say(['Confirm with your passkey to apply:'].concat(begun.data.changes.map(line=>'- ' + line)), false);
-      const options = begun.data.options;
-      options.challenge = b64.toBuf(options.challenge);
-      (options.allowCredentials || []).forEach(c=>c.id = b64.toBuf(c.id));
       let credential;
-      try{ credential = await navigator.credentials.get({publicKey: options}); }
+      try{ credential = await askPasskey(begun.data.options); }
       catch(error){say('The passkey check was cancelled. Nothing was changed.', true); return;}
-      const done = await post('/api/settings/commit', {csrf, state: begun.data.state, credential:{
-        id: credential.id, rawId: b64.toStr(credential.rawId), type: credential.type,
-        clientExtensionResults: credential.getClientExtensionResults(),
-        response:{clientDataJSON: b64.toStr(credential.response.clientDataJSON),
-          authenticatorData: b64.toStr(credential.response.authenticatorData),
-          signature: b64.toStr(credential.response.signature),
-          userHandle: credential.response.userHandle ? b64.toStr(credential.response.userHandle) : null}}});
+      const done = await post('/api/settings/commit', {csrf, state: begun.data.state, credential});
       if(done.data.ok){say(['Saved and active now:'].concat(done.data.changes.map(line=>'- ' + line)), false);}
       else{say(done.data.message || 'The change was not saved.', true);}
     }catch(error){say('The change could not be sent.', true);}
@@ -519,7 +512,7 @@ _SETTINGS_JS = """
 
 # Adds a passkey in three steps: ask, prove a passkey the owner already has (a check
 # bound to "add a passkey" and good for nothing else), then let the device create the
-# new one. `b64` and `post` are the helpers that passkey.js defines.
+# new one. `askPasskey`, `b64` and `post` are the helpers that passkey.js defines.
 _PASSKEYS_JS = """
 (function(){
   const form = document.getElementById('passkeys');
@@ -542,19 +535,10 @@ _PASSKEYS_JS = """
       }
       if(!begun.data.ok){say(begun.data.message || 'A passkey cannot be added right now.', true); return;}
       say('First confirm with a passkey you already have.', false);
-      const ask = begun.data.options;
-      ask.challenge = b64.toBuf(ask.challenge);
-      (ask.allowCredentials || []).forEach(c=>c.id = b64.toBuf(c.id));
       let proof;
-      try{ proof = await navigator.credentials.get({publicKey: ask}); }
+      try{ proof = await askPasskey(begun.data.options); }
       catch(error){say('The passkey check was cancelled. Nothing was added.', true); return;}
-      const confirmed = await post('/api/passkeys/confirm', {csrf, state: begun.data.state, credential:{
-        id: proof.id, rawId: b64.toStr(proof.rawId), type: proof.type,
-        clientExtensionResults: proof.getClientExtensionResults(),
-        response:{clientDataJSON: b64.toStr(proof.response.clientDataJSON),
-          authenticatorData: b64.toStr(proof.response.authenticatorData),
-          signature: b64.toStr(proof.response.signature),
-          userHandle: proof.response.userHandle ? b64.toStr(proof.response.userHandle) : null}}});
+      const confirmed = await post('/api/passkeys/confirm', {csrf, state: begun.data.state, credential: proof});
       if(!confirmed.data.ok){say(confirmed.data.message || 'That passkey was not accepted.', true); return;}
       say('Now create the new passkey: choose where to keep it when your device asks.', false);
       const make = confirmed.data.options;
@@ -590,18 +574,31 @@ async function post(path, body){
   return {status:r.status, data: await r.json().catch(()=>({}))};
 }
 function say(id,text){const e=document.getElementById(id); if(e){e.textContent=text; e.hidden=false;}}
+// Asks for one of the owner's passkeys and returns the answer to send to the broker.
+// Where the broker knows a passkey is on this device it says so (`transports`), and
+// Windows goes straight to the fingerprint. If that fails, the next try leaves it out,
+// so a passkey that is now on a phone or a security key can still be chosen.
+let anyDevice = false;
+async function askPasskey(o){
+  o.challenge = b64.toBuf(o.challenge);
+  (o.allowCredentials || []).forEach(c=>{c.id = b64.toBuf(c.id); if(anyDevice) delete c.transports;});
+  let cred;
+  try{ cred = await navigator.credentials.get({publicKey: o}); }
+  catch(error){ anyDevice = true; throw error; }
+  return {id: cred.id, rawId: b64.toStr(cred.rawId), type: cred.type,
+    authenticatorAttachment: cred.authenticatorAttachment || null,
+    clientExtensionResults: cred.getClientExtensionResults(),
+    response:{clientDataJSON: b64.toStr(cred.response.clientDataJSON),
+      authenticatorData: b64.toStr(cred.response.authenticatorData),
+      signature: b64.toStr(cred.response.signature),
+      userHandle: cred.response.userHandle ? b64.toStr(cred.response.userHandle) : null}};
+}
 async function signIn(){
   try{
     const begin = await post('/auth/begin',{});
     if(begin.status!==200){say('msg','Sign-in is not available.');return;}
-    const o = begin.data.options;
-    o.challenge=b64.toBuf(o.challenge);
-    (o.allowCredentials||[]).forEach(c=>c.id=b64.toBuf(c.id));
-    const cred = await navigator.credentials.get({publicKey:o});
-    const done = await post('/auth/finish',{state:begin.data.state,credential:{
-      id:cred.id,rawId:b64.toStr(cred.rawId),type:cred.type,clientExtensionResults:cred.getClientExtensionResults(),
-      response:{clientDataJSON:b64.toStr(cred.response.clientDataJSON),authenticatorData:b64.toStr(cred.response.authenticatorData),
-        signature:b64.toStr(cred.response.signature),userHandle:cred.response.userHandle?b64.toStr(cred.response.userHandle):null}}});
+    const credential = await askPasskey(begin.data.options);
+    const done = await post('/auth/finish',{state:begin.data.state,credential});
     if(done.status===200){location.href='/';}else{say('msg','That passkey was not accepted.');}
   }catch(e){say('msg','Sign-in was cancelled or failed.');}
 }
