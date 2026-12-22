@@ -625,4 +625,5 @@ _LEVEL_1_ROUTES = {
     "GET /static/passkeys.js",
 }
 # Level 3 added no route: it marks the fix for a file save ending a sign-in.
-ROUTES_AT_LEVEL = {1: _LEVEL_1_ROUTES, 2: _LEVEL_1_ROUTES, 3: _LEVEL_1_ROUTES, 4: _LEVEL_1_ROUTES}
+# Nor did levels 4 and 5 (the passkey prompt, and the log's routine requests).
+ROUTES_AT_LEVEL = {level: _LEVEL_1_ROUTES for level in range(1, 6)}
