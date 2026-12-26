@@ -49,7 +49,7 @@ jobs:
       # dependencies, so it needs only the Node that the runner already has. (The app's
       # Rust tests need its whole toolchain and are run where it is built.)
       - name: Desktop window logic and release guard
-        run: node --test desktop/tests/view.test.js desktop/tests/release.test.js
+        run: node --test desktop/tests/view.test.js desktop/tests/release.test.js desktop/tests/passkey.test.js
 
   docker:
     # The images MCP clients and the broker host actually run.

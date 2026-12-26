@@ -15,7 +15,7 @@ It is a shell around the broker, not a second authority. It never sees your NAS 
 
 1. Copy `synology-broker.exe` to a folder you keep (it makes `synology-broker-data/` beside itself for the browser's data, so the folder is the whole app) and run it.
 2. The window is a card with two steps. Type the Windows password of the broker's account and press **Start Broker** (step 1). A progress bar shows until the broker answers.
-3. Step 2 is the passkey: the broker's own sign-in page shows in the card and asks for it by itself (press its button to try again). Then the card becomes a sidebar (**Clients**, **Settings**, **Log**) with the broker's page beside it.
+3. Step 2 is the passkey: the broker's own sign-in page shows in the card and asks for it by itself (press its button to try again). Then the card becomes a sidebar (**Clients**, **Settings**, **Log**) with the broker's page beside it. When your sign-in ends by itself later, the card comes back and waits for that button.
 4. **Clients** is one table: tick one client, several or all, type the NAS password once, and **Sign in** signs the ticked ones in. **Disconnect** ends them. The last two columns are dots; hover over one to see what it means.
 5. **Sign out** (bottom of the sidebar, or **Back** on the passkey step) stops the broker and returns to the Windows password. There is no other way to leave a signed-in page with the broker still running: the broker is meant to be started by this app and by nothing else.
 6. **The X closes the app, and the broker with it.** Because that disconnects every client, the app asks first while a broker is running. While **Update Broker** is running it does not close at all, and says so: ending the update halfway could leave the broker's folder locked. The title bar has the sidebar toggle, Back and Forward through the pages you have visited, a dot for the broker's state (grey stopped, amber starting, green running, amber while a client is waiting, red for a problem), minimise, maximise and close.
@@ -128,7 +128,7 @@ Needs Rust (`rustup`, stable MSVC), the Visual Studio *C++ build tools*, Node an
 ```bash
 npm install
 npx tauri build --no-bundle      # synology-broker.exe in src-tauri/target/release/
-node --test tests/view.test.js tests/release.test.js   # what the window shows; the release guard
+node --test tests/view.test.js tests/release.test.js tests/passkey.test.js   # what the window shows; the release guard
 cd src-tauri && cargo test       # config, alerts, launch and update lines, trust, levels
 ```
 
@@ -140,7 +140,7 @@ A **debug** build (`npx tauri build --debug --no-bundle`) has two switches that 
 desktop/
   ui/         the window's own view (plain HTML, CSS and JS; no framework, no build step):
               view.js decides what to show for a status, app.js puts it on the page
-  tests/      view.test.js and release.test.js (node --test; both also run in CI)
+  tests/      view.test.js, release.test.js and passkey.test.js (node --test; all run in CI)
   src-tauri/
     src/      main.rs (the window, close), commands.rs (including the broker page's view), launch.rs (CreateProcessWithLogonW,
               the update line), trust.rs (Windows' certificate store), monitor.rs (health,
