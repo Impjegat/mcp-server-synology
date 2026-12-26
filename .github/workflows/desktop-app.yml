@@ -1,0 +1,53 @@
+name: Desktop app
+
+# Tests the desktop app and builds synology-broker.exe on a Windows runner, so that
+# nothing has to be built on a personal computer. The exe is made only from a commit on
+# main, because that commit is compiled in: it is the version Update Broker fetches.
+# Download it from the run's Artifacts. No secrets are used.
+on:
+  pull_request:
+    paths: ["desktop/**", ".github/workflows/desktop-app.yml"]
+  push:
+    branches: [main]
+    paths: ["desktop/**", ".github/workflows/desktop-app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BROKER_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Install the Tauri command line
+        working-directory: desktop
+        run: npm ci
+      - name: Rust tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: Build
+        working-directory: desktop
+        run: npx tauri build --no-bundle -- --locked
+      - name: Record the checksum and the commit
+        shell: bash
+        working-directory: desktop/src-tauri/target/release
+        run: |
+          grep -aq "$BROKER_COMMIT" synology-broker.exe
+          sha256sum synology-broker.exe | tee synology-broker.exe.sha256
+          echo "$BROKER_COMMIT" > commit.txt
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: synology-broker
+          path: |
+            desktop/src-tauri/target/release/synology-broker.exe
+            desktop/src-tauri/target/release/synology-broker.exe.sha256
+            desktop/src-tauri/target/release/commit.txt
+          if-no-files-found: error
