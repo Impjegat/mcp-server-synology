@@ -76,7 +76,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      No new page; raised so the app offers Update Broker for it.
 #   5: The log leaves out successful routine requests and masks sign-in ids, as it was
 #      meant to. No new page; raised so the app offers Update Broker for it.
-PRIVATE_PAGE_LEVEL = 5
+#   6: The passkey step no longer gets stuck behind the browser's own error box after a
+#      sign-in ends. No new page; raised so the app offers Update Broker for it.
+PRIVATE_PAGE_LEVEL = 6
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -303,7 +305,7 @@ _DASHBOARD_JS = """
     busy = true;
     try{
       const r = await fetch('/api/state',{credentials:'same-origin',cache:'no-store'});
-      if(r.status===401){location.href='/';return;}
+      if(r.status===401){location.href='/?m=ended';return;}
       if(!r.ok) return;
       const data = await r.json();
       const shown = table.querySelectorAll('tbody tr[data-client]');
@@ -329,7 +331,7 @@ _LOG_JS = """
     if(document.hidden) return;
     try{
       const r = await fetch('/api/log',{credentials:'same-origin',cache:'no-store'});
-      if(r.status===401){location.href='/';return;}
+      if(r.status===401){location.href='/?m=ended';return;}
       if(!r.ok) return;
       const data = await r.json();
       const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
@@ -580,13 +582,27 @@ function say(id,text){const e=document.getElementById(id); if(e){e.textContent=t
 // Where the broker knows a passkey is on this device it says so (`transports`), and
 // Windows goes straight to the fingerprint. If that fails, the next try leaves it out,
 // so a passkey that is now on a phone or a security key can still be chosen.
+//
+// Nobody may be there to answer. When the browser's own time limit runs out it shows an
+// error box over the page and keeps the request open until the box is closed, and in the
+// app's small sign-in card the box covers the button while its Close is out of sight. So
+// this page gives up first, which takes away the prompt and any such box, and leaves the
+// browser's limit well after that. Asking again also ends the request before it.
+const ASK_MS = 60000, BROWSER_MS = 180000;
 let anyDevice = false;
+let asking = null;
 async function askPasskey(o){
+  if(asking) asking.abort();
+  const mine = asking = new AbortController();
+  const timer = setTimeout(()=>mine.abort(), ASK_MS);
+  o.timeout = BROWSER_MS;
   o.challenge = b64.toBuf(o.challenge);
   (o.allowCredentials || []).forEach(c=>{c.id = b64.toBuf(c.id); if(anyDevice) delete c.transports;});
   let cred;
-  try{ cred = await navigator.credentials.get({publicKey: o}); }
-  catch(error){ anyDevice = true; throw error; }
+  try{ cred = await navigator.credentials.get({publicKey: o, signal: mine.signal}); }
+  // Giving up says nothing about where the passkey is, so only a real failure counts.
+  catch(error){ if(!mine.signal.aborted) anyDevice = true; throw error; }
+  finally{ clearTimeout(timer); if(asking === mine) asking = null; }
   return {id: cred.id, rawId: b64.toStr(cred.rawId), type: cred.type,
     authenticatorAttachment: cred.authenticatorAttachment || null,
     clientExtensionResults: cred.getClientExtensionResults(),
@@ -595,14 +611,16 @@ async function askPasskey(o){
       signature: b64.toStr(cred.response.signature),
       userHandle: cred.response.userHandle ? b64.toStr(cred.response.userHandle) : null}};
 }
+let attempt = 0;
 async function signIn(){
+  const mine = ++attempt;
   try{
     const begin = await post('/auth/begin',{});
     if(begin.status!==200){say('msg','Sign-in is not available.');return;}
     const credential = await askPasskey(begin.data.options);
     const done = await post('/auth/finish',{state:begin.data.state,credential});
     if(done.status===200){location.href='/';}else{say('msg','That passkey was not accepted.');}
-  }catch(e){say('msg','Sign-in was cancelled or failed.');}
+  }catch(e){if(mine===attempt) say('msg','Sign-in was cancelled or failed.');}
 }
 async function enroll(){
   try{
@@ -622,8 +640,10 @@ async function enroll(){
 }
 document.addEventListener('DOMContentLoaded',()=>{
   const a=document.getElementById('signin'); if(a)a.addEventListener('click',signIn);
-  // Inside the app the passkey is asked for as soon as the page is there; the button stays for a retry.
-  if(a && document.body.classList.contains('embedded')) signIn();
+  // Inside the app the passkey is asked for as soon as the page is there; the button stays for a
+  // retry. Not when the page came here by itself because a sign-in ended (`?m=`, from the pages
+  // that refresh themselves): nobody may be at the computer, so it waits for the button.
+  if(a && document.body.classList.contains('embedded') && !location.search) signIn();
   const b=document.getElementById('enroll'); if(b)b.addEventListener('click',enroll);
 });
 """

@@ -1358,6 +1358,21 @@ class TestShownInsideTheApp:
         assert "classList.contains('embedded')" in script and "signIn();" in script
 
     @pytest.mark.asyncio
+    async def test_a_page_that_finds_the_sign_in_ended_does_not_ask_for_the_passkey_by_itself(
+        self, private
+    ):
+        """Nobody may be there: an unanswered prompt ends in the browser's own error box,
+        which covers the button in the app's small card."""
+        async with private.client() as http:
+            script = (await http.get("/static/passkey.js")).text
+            pages = [(await http.get(f"/static/{n}.js")).text for n in ("dashboard", "log")]
+            ended = await http.get("/?m=ended", headers=APP_AGENT)
+        for page in pages:
+            assert "if(r.status===401){location.href='/?m=ended';return;}" in page
+        assert "&& !location.search) signIn();" in script
+        assert ended.status_code == 200 and "<title>Sign in</title>" in ended.text
+
+    @pytest.mark.asyncio
     async def test_the_user_agent_changes_nothing_but_the_look(self, private):
         async with private.client() as http:
             refused = await http.post("/disconnect", headers={**JSON_HEADERS, **APP_AGENT}, data={})
