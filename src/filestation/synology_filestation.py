@@ -59,11 +59,20 @@ _REQUEST_TIMEOUT = 15  # a single request, when no deadline is bounding it
 _RESULTS_TIMEOUT = 15  # fetching a finished search's results
 _CLEANUP_TIMEOUT = 5  # stopping a task that is abandoned or failed
 _POLL_INTERVAL = 0.5
+# DSM sometimes drops a search it has just started. The original project measured
+# about 60% of them on DSM 7.3.2, up to nine in a row, so start again generously.
+_SEARCH_ATTEMPTS = 20
+_SEARCH_RETRY_DELAY = 0.2
+_SEARCH_PAGE_SIZE = 1000
 
 
 class _DeadlineError(Exception):
     """A time budget ran out. Raised by `_make_request` and `_wait_for_task`;
     each operation turns it into its own "timed out after N seconds" error."""
+
+
+class _MoveOutcomeUnknown(Exception):  # noqa: N818 - it says what is not known, not an error
+    """Time ran out with a move under way: the item may be in either folder."""
 
 
 def _decode_downloaded_text(content: bytes, declared_encoding: Optional[str]) -> str:
@@ -340,20 +349,17 @@ class SynologyFileStation:
                 raise _DeadlineError()
             time.sleep(min(_POLL_INTERVAL, remaining))
 
-    def _stop_task(self, api: str, version: str, task_id: str) -> None:
-        """Ask DSM to stop a task that is being abandoned or has failed. Bounded
-        by `_CLEANUP_TIMEOUT`, and any failure is ignored: this is cleanup, and
-        must not replace the error that made it necessary."""
-        try:
-            self._make_request(
-                api,
-                version,
-                "stop",
-                taskid=task_id,
-                deadline=time.monotonic() + _CLEANUP_TIMEOUT,
-            )
-        except Exception:
-            pass
+    def _stop_task(self, api: str, version: str, task_id: str, *, also_clean: bool = False) -> None:
+        """Ask DSM to stop a task that is being abandoned or has failed, and, for a
+        search (`also_clean`), to forget it. Bounded by `_CLEANUP_TIMEOUT` in all,
+        and any failure is ignored: this is cleanup, and must not replace the
+        error that made it necessary."""
+        deadline = time.monotonic() + _CLEANUP_TIMEOUT
+        for method in ("stop", "clean") if also_clean else ("stop",):
+            try:
+                self._make_request(api, version, method, taskid=task_id, deadline=deadline)
+            except Exception:
+                pass
 
     def _make_upload_request(
         self, api: str, version: str, method: str, files: Dict[str, Any], **params
@@ -526,7 +532,7 @@ class SynologyFileStation:
 
         files = data.get("files", [])
         if not files:
-            raise Exception(f"File not found: {path}")
+            raise FileNotFoundError(f"File not found: {path}")
 
         file_info = files[0]
 
@@ -534,7 +540,7 @@ class SynologyFileStation:
         # the entry itself, with the request as a whole still success:true.
         if "code" in file_info:
             if file_info["code"] == 408:
-                raise Exception(f"File not found: {path}")
+                raise FileNotFoundError(f"File not found: {path}")
             raise Exception(f"Cannot get info for {path} (DSM error {file_info['code']})")
 
         result = {
@@ -582,13 +588,17 @@ class SynologyFileStation:
         return result
 
     def search_files(self, path: str, pattern: str) -> List[Dict[str, Any]]:
-        """Search for files matching a pattern.
+        """Search a folder, and everything under it, for names containing `pattern`.
+
+        DSM compares without regard to case and gives wildcards no meaning of
+        their own: `*.pdf` finds what `.pdf` finds.
 
         Starting the search and waiting for it to finish share one
         `_SEARCH_LIMIT` (120 s) budget; every request inside it is cut off at
-        the time left. Fetching the results (up to `_RESULTS_TIMEOUT`) and
-        stopping the task afterwards (up to `_CLEANUP_TIMEOUT`) have their own
-        allowances, so the call takes at most 140 s in all.
+        the time left. Fetching further pages of results (up to
+        `_RESULTS_TIMEOUT`) and ending the task afterwards (up to
+        `_CLEANUP_TIMEOUT`) have their own allowances, so the call takes at
+        most 140 s in all.
         """
         formatted_path = self._format_path(path)
         self._check_critical_path(formatted_path)
@@ -599,71 +609,122 @@ class SynologyFileStation:
         # A wall-clock deadline, not a tally of time spent sleeping: each
         # request can itself take time a sleep counter never sees.
         deadline = time.monotonic() + _SEARCH_LIMIT
-        timed_out = f"Search operation timed out after {_SEARCH_LIMIT} seconds"
-
-        # Start search
+        found: Optional[List[Dict[str, Any]]] = None
         try:
-            start_data = self._make_request(
-                "SYNO.FileStation.Search",
-                "2",
-                "start",
-                deadline=deadline,
-                folder_path=formatted_path,
-                pattern=pattern,
-            )
+            for attempt in range(_SEARCH_ATTEMPTS):
+                if attempt:
+                    time.sleep(_SEARCH_RETRY_DELAY)
+                found = self._run_search(formatted_path, pattern, deadline)
+                if found is not None:
+                    break
         except _DeadlineError:
-            # No task id came back, so there is nothing to stop.
-            raise Exception(timed_out) from None
+            raise Exception(f"Search operation timed out after {_SEARCH_LIMIT} seconds") from None
+        if found is None:
+            raise Exception(
+                f"The NAS dropped the search {_SEARCH_ATTEMPTS} times in a row. "
+                "Trying again usually works."
+            )
 
+        return [
+            {
+                "name": file_info.get("name"),
+                "path": file_info.get("path"),
+                "type": "directory" if file_info.get("isdir") else "file",
+                "size": (file_info.get("additional") or {}).get("size", file_info.get("size", 0)),
+            }
+            for file_info in found
+            if self._entry_allowed(file_info, denied)
+        ]
+
+    def _run_search(
+        self, formatted_path: str, pattern: str, deadline: float
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Run one search task and return everything it found, unfiltered, or None
+        if DSM dropped the task. Raises `_DeadlineError` when time runs out."""
+        start_data = self._make_request(
+            "SYNO.FileStation.Search",
+            "2",
+            "start",
+            deadline=deadline,
+            folder_path=formatted_path,
+            pattern=pattern,
+        )
         task_id = start_data.get("taskid")
         if not task_id:
             raise Exception("Failed to start search task")
 
         try:
-            # Wait for search to complete
-            try:
-                self._wait_for_task("SYNO.FileStation.Search", "2", task_id, deadline)
-            except _DeadlineError:
-                raise Exception(timed_out) from None
+            # A search has no `status` method (DSM answers 103); its `list` says
+            # whether it has finished.
+            while True:
+                page = self._search_page(task_id, 0, deadline)
+                if page is None:
+                    return None
+                if page.get("finished"):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _DeadlineError()
+                time.sleep(min(_POLL_INTERVAL, remaining))
 
-            # Get results — a fresh allowance, so a search that finishes just
-            # inside its limit is not thrown away for want of time to read it.
-            list_params: Dict[str, Any] = {"taskid": task_id}
-            if self.folder_guard is not None:
-                # Ask where each hit really lives, so a link out of the
-                # searched folder can be filtered out below.
-                list_params["additional"] = json.dumps(["real_path"])
-            try:
-                result_data = self._make_request(
-                    "SYNO.FileStation.Search",
-                    "2",
-                    "list",
-                    deadline=time.monotonic() + _RESULTS_TIMEOUT,
-                    **list_params,
-                )
-            except _DeadlineError:
-                raise Exception(
-                    f"Search finished, but fetching its results timed out after "
-                    f"{_RESULTS_TIMEOUT} seconds"
-                ) from None
-
-            files = [f for f in result_data.get("files", []) if self._entry_allowed(f, denied)]
-            return [
-                {
-                    "name": file_info.get("name"),
-                    "path": file_info.get("path"),
-                    "type": "directory" if file_info.get("isdir") else "file",
-                    "size": file_info.get("size", 0),
-                }
-                for file_info in files
-            ]
-
+            # The remaining pages get a fresh allowance, so a search that finishes
+            # just inside its limit is not thrown away for want of time to read it.
+            files = list(page.get("files") or [])
+            total = page.get("total", len(files))
+            results_deadline = time.monotonic() + _RESULTS_TIMEOUT
+            while len(files) < total:
+                try:
+                    page = self._search_page(task_id, len(files), results_deadline)
+                except _DeadlineError:
+                    raise Exception(
+                        f"Search finished, but fetching its results timed out after "
+                        f"{_RESULTS_TIMEOUT} seconds"
+                    ) from None
+                if page is None:
+                    # Gone part-way: start over rather than pass off some of the
+                    # results as all of them.
+                    return None
+                batch = page.get("files") or []
+                if not batch:
+                    break
+                files.extend(batch)
+            return files
         finally:
-            # Clean up search task
-            self._stop_task("SYNO.FileStation.Search", "2", task_id)
+            self._stop_task("SYNO.FileStation.Search", "2", task_id, also_clean=True)
 
-    def rename_file(self, path: str, new_name: str) -> Dict[str, Any]:
-        """Rename a file or directory.
+    def _search_page(self, task_id: str, offset: int, deadline: float) -> Optional[Dict[str, Any]]:
+        """One page of a search's results, or None if DSM no longer has the task.
+
+        A live task always reports `total` or `files`, even while it runs; for one
+        it does not know, DSM answers `finished` with neither. Asked twice before
+        that is believed."""
+        additional = ["size"]
+        if self.folder_guard is not None:
+            # Ask where each hit really lives, so a link out of the searched
+            # folder can be filtered out.
+            additional.append("real_path")
+        for attempt in range(2):
+            if attempt:
+                time.sleep(min(_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+            data = self._make_request(
+                "SYNO.FileStation.Search",
+                "2",
+                "list",
+                deadline=deadline,
+                taskid=task_id,
+                offset=offset,
+                limit=_SEARCH_PAGE_SIZE,
+                additional=json.dumps(additional),
+            )
+            if "total" in data or "files" in data:
+                return data
+        return None
+
+    def rename_file(
+        self, path: str, new_name: str, *, deadline: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Rename a file or directory. `deadline` is passed to the request (see
+        `_make_request`); `move_file` uses it to stay inside its time limit.
 
         Args:
             path: Full path to the file/directory to rename
@@ -702,6 +763,7 @@ class SynologyFileStation:
             "2",
             "rename",
             use_post=False,  # Official docs specify GET
+            deadline=deadline,
             path=path_array,
             name=name_array,
         )
@@ -888,6 +950,7 @@ class SynologyFileStation:
         if not formatted_path or formatted_path == "/":
             raise Exception("Invalid path - cannot delete root")
 
+        self._refuse_share_root(formatted_path, "delete")
         self._check_critical_path(formatted_path)
         self._verify_location(formatted_path)
 
@@ -971,6 +1034,17 @@ class SynologyFileStation:
             # Try to stop the task if it's still running
             self._stop_task("SYNO.FileStation.Delete", "2", task_id)
             raise
+
+    @staticmethod
+    def _refuse_share_root(path: str, action: str) -> None:
+        """Refuse to delete or move a whole shared folder. File Station paths begin
+        with the share, so a path of one part names all of it (or of two, when the
+        first is a volume)."""
+        if re.fullmatch(r"(/volume\d+)?/[^/]+", path):
+            raise Exception(
+                f"Refusing to {action} {path}: that is a whole shared folder. "
+                "Name something inside it instead, or manage the share in DSM."
+            )
 
     def _check_critical_path(self, path: str) -> None:
         """Check if path is a critical system path, or inside one — raise if so.
@@ -1182,39 +1256,134 @@ class SynologyFileStation:
     def move_file(
         self, source_path: str, destination_path: str, overwrite: bool = False
     ) -> Dict[str, Any]:
-        """Move a file or directory to a new location.
+        """Move a file or directory into a folder, or to a new full path.
 
-        Starting the move and waiting for it to finish share one `_MOVE_LIMIT`
-        (60 s) budget, and every request inside it is cut off at the time
-        left. Stopping the task after a failure gets its own
-        `_CLEANUP_TIMEOUT`, so the call takes at most 65 s.
+        DSM can only move something into an existing folder, under the name it
+        has. A destination that is not an existing folder is therefore taken as
+        the new full path, and reached with a rename as well as a move.
+
+        Everything up to the end of the move shares one `_MOVE_LIMIT` (60 s)
+        budget, and the requests that look, rename and move are cut off at the
+        time left. Clearing up after a failure, or checking the result of a
+        success, gets its own `_CLEANUP_TIMEOUT`.
 
         Args:
             source_path: Full path to the file/directory to move
-            destination_path: Destination path (can be directory or full path with new name)
-            overwrite: Whether to overwrite existing files at destination
+            destination_path: An existing folder to move into, or a full path whose
+                last part is the new name
+            overwrite: Whether to overwrite an existing file at the destination
 
         Returns:
             Dict with operation result
         """
-        formatted_source = self._format_path(source_path)
-        formatted_dest = self._format_path(destination_path)
+        source = self._format_path(source_path)
+        dest = self._format_path(destination_path)
 
         # Check for critical paths
-        self._check_critical_path(formatted_source)
-        self._verify_location(formatted_source)
-        self._check_critical_path(formatted_dest)
-        self._verify_location(formatted_dest)
+        self._check_critical_path(source)
+        self._verify_location(source)
+        self._check_critical_path(dest)
+        self._verify_location(dest)
 
         # Validate paths
-        if not formatted_source or formatted_source == "/":
+        if not source or source == "/":
             raise Exception("Invalid source path")
-
-        if not formatted_dest or formatted_dest == "/":
+        if not dest or dest == "/":
             raise Exception("Invalid destination path")
+        self._refuse_share_root(source, "move")
+        if (dest + "/").startswith(source + "/"):
+            raise Exception(f"Cannot move {source} to itself or into itself: {dest}")
 
-        # Start the move operation
         deadline = time.monotonic() + _MOVE_LIMIT  # wall-clock, as in search_files
+        source_folder, source_name = posixpath.split(source)
+        try:
+            into_folder = self._type_of(dest, deadline) == "directory"
+            folder, name = (dest, source_name) if into_folder else posixpath.split(dest)
+            if not into_folder:
+                # The folder may lie outside the client's own even when `dest` does not.
+                self._check_critical_path(folder)
+                if folder == "/" or self._type_of(folder, deadline) != "directory":
+                    raise Exception(f"Destination folder does not exist: {folder}")
+            final = f"{folder}/{name}"
+            self._check_critical_path(final)
+            if final == source:
+                raise Exception(f"{source} is already there")
+
+            taken = self._type_of(final, deadline)
+            if taken == "directory" or (taken and not overwrite):
+                raise Exception(f"Destination path already exists: {final}")
+
+            if folder == source_folder:
+                if taken:
+                    raise Exception(
+                        f"Cannot replace {final} by renaming {source}. Delete {final} first."
+                    )
+                self._rename_step(source, name, deadline)
+                return self._moved(source, final)
+            if name == source_name:
+                task_id = self._move_into(source, folder, overwrite, deadline)
+                return self._moved(source, final, task_id)
+
+            # A new folder and a new name. Rename first, so that the move cannot
+            # meet a file with the old name in the new folder.
+            staged = f"{source_folder}/{name}"
+            self._check_critical_path(staged)
+            if self._type_of(staged, deadline):
+                raise Exception(
+                    f"Cannot move {source} to {final} in one step, because {staged} exists "
+                    "too. Move it into the folder first, then rename it there."
+                )
+            self._rename_step(source, name, deadline)
+            try:
+                task_id = self._move_into(staged, folder, overwrite, deadline)
+            except Exception as e:
+                raise self._undo_rename(source, staged, e) from None
+            return self._moved(source, final, task_id)
+        except _DeadlineError:
+            # Only a request that looks something up gets here; the ones that
+            # change something say for themselves what may have happened.
+            raise Exception(
+                f"Move operation timed out after {_MOVE_LIMIT} seconds; nothing was moved"
+            ) from None
+
+    def _type_of(self, path: str, deadline: float) -> Optional[str]:
+        """ "file" or "directory", or None if there is nothing at `path`."""
+        try:
+            return self.get_file_info(path, deadline=deadline)["type"]
+        except FileNotFoundError:
+            return None
+
+    def _rename_step(self, path: str, name: str, deadline: float) -> None:
+        """The rename that is part of a move."""
+        try:
+            self.rename_file(path, name, deadline=deadline)
+        except _DeadlineError:
+            raise Exception(
+                f"Move operation timed out after {_MOVE_LIMIT} seconds while renaming. The NAS "
+                f"may have renamed {path} to {name} anyway — check before retrying."
+            ) from None
+
+    def _undo_rename(self, source: str, staged: str, error: Exception) -> Exception:
+        """After a rename whose move then failed: put the old name back if the item
+        is still where it was, and return the error to raise, which says where the
+        item is if it is not."""
+        if isinstance(error, _MoveOutcomeUnknown):
+            return Exception(f"{error} It was renamed first, so look for {staged} too.")
+        try:
+            deadline = time.monotonic() + _CLEANUP_TIMEOUT
+            self.rename_file(staged, posixpath.basename(source), deadline=deadline)
+        except Exception:
+            message = f"{error}. {source} had already been renamed and may now be {staged}."
+            if isinstance(error, (AuthenticationRequired, RedirectRefused)):
+                # These must keep their type: the server acts on it.
+                logger.warning("A move failed after its rename, which was not undone")
+                return error
+            return Exception(message)
+        return error
+
+    def _move_into(self, source: str, folder: str, overwrite: bool, deadline: float) -> str:
+        """Have DSM move `source` into the existing `folder`, wait for it, and
+        return the task's id."""
         timed_out = f"Move operation timed out after {_MOVE_LIMIT} seconds"
         try:
             start_data = self._make_request(
@@ -1222,17 +1391,20 @@ class SynologyFileStation:
                 "3",
                 "start",
                 deadline=deadline,
-                path=formatted_source,
-                dest_folder_path=formatted_dest,
-                overwrite=overwrite,
-                remove_src=True,  # This makes it a move operation instead of copy
+                # A JSON array: given a plain path, DSM can report a finished task
+                # that moved nothing.
+                path=json.dumps([source]),
+                dest_folder_path=folder,
+                overwrite=json.dumps(overwrite),
+                remove_src="true",  # a move, not a copy
+                accurate_progress="true",
             )
         except _DeadlineError:
             # Abandoned without an answer: DSM may have acted on it, and there
             # is no task id to stop.
-            raise Exception(
+            raise _MoveOutcomeUnknown(
                 f"{timed_out} while starting the move. The NAS may have started it anyway "
-                f"— check {formatted_source} and {formatted_dest} before retrying."
+                f"— check {source} and {folder} before retrying."
             ) from None
 
         task_id = start_data.get("taskid")
@@ -1240,35 +1412,42 @@ class SynologyFileStation:
             raise Exception("Failed to start move task")
 
         try:
-            # Wait for move to complete
             status_data = self._wait_for_task("SYNO.FileStation.CopyMove", "3", task_id, deadline)
-
-            # Check if there were any errors
-            if "error" in status_data:
-                error_info = status_data["error"]
-                raise Exception(f"Move failed: {error_info}")
-
-            # Determine the final destination path
-            source_name = os.path.basename(formatted_source)
-            if formatted_dest.endswith("/") or not os.path.splitext(formatted_dest)[1]:
-                # Destination is a directory
-                final_dest = os.path.join(formatted_dest, source_name).replace("\\", "/")
-            else:
-                # Destination includes the new filename
-                final_dest = formatted_dest
-
-            return {
-                "success": True,
-                "source_path": formatted_source,
-                "destination_path": final_dest,
-                "task_id": task_id,
-                "message": f"Successfully moved '{formatted_source}' to '{final_dest}'",
-            }
-
         except _DeadlineError:
             self._stop_task("SYNO.FileStation.CopyMove", "3", task_id)
-            raise Exception(timed_out) from None
+            raise _MoveOutcomeUnknown(
+                f"{timed_out}. Part of it may have been moved — check {source} and {folder} "
+                "before retrying."
+            ) from None
         except Exception:
             # Try to stop the task if it's still running
             self._stop_task("SYNO.FileStation.CopyMove", "3", task_id)
             raise
+        if "error" in status_data:
+            raise Exception(f"Move failed: {status_data['error']}")
+        return task_id
+
+    def _moved(self, source: str, final: str, task_id: Optional[str] = None) -> Dict[str, Any]:
+        """The answer for a move DSM says is done, once it has been looked for: DSM
+        can report a finished task that moved nothing. If the look itself fails the
+        move is still reported, as not checked."""
+        deadline = time.monotonic() + _CLEANUP_TIMEOUT
+        try:
+            verified = self._type_of(final, deadline) is not None
+        except Exception:
+            verified = None
+        if verified is False:
+            raise Exception(
+                f"The NAS reported the move as finished, but {final} is not there. "
+                f"Check {source} before retrying."
+            )
+        result: Dict[str, Any] = {
+            "success": True,
+            "source_path": source,
+            "destination_path": final,
+            "verified": bool(verified),
+            "message": f"Successfully moved '{source}' to '{final}'",
+        }
+        if task_id:
+            result["task_id"] = task_id
+        return result

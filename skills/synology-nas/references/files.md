@@ -8,7 +8,7 @@
 | `list_directory` | List contents of a path | `path` |
 | `get_file_info` | Detailed metadata for one file/dir | `path` |
 | `get_file_content` | Read the bytes of a file | `path` |
-| `search_files` | Pattern search under a path (wildcards: `*.pdf`) | `path`, `pattern` |
+| `search_files` | Search by name under a path (`.pdf`; no wildcards) | `path`, `pattern` |
 | `create_file` | Create a new file with content | `path` |
 | `create_directory` | Make a new folder | `folder_path`, `name` |
 | `rename_file` | Rename in-place | `path`, `new_name` |
@@ -60,7 +60,7 @@ create_directory(folder_path="/volume1/projects", name="2026/q2/budgets", force_
 
 - **`delete` is recursive on directories.** It auto-detects file vs. directory. Confirm with the user before deleting anything that looks like a folder, especially if it's not empty.
 - **Missing paths are errors.** `get_file_info` and `get_file_content` on a path that doesn't exist fail with "File not found" rather than returning an empty file.
-- **Some paths are refused outright**: a volume root such as `/volume1` itself, `/homes` itself, and anything under `/var`, `/etc`, `/usr`, `/bin` or `/sbin`. Shares and folders underneath a volume are fine.
+- **Some paths are refused outright**: a whole shared folder (`/Photos`) for `delete` and `move_file`; and, for everything, a volume root such as `/volume1` itself, `/homes` itself, and anything under `/var`, `/etc`, `/usr`, `/bin` or `/sbin`. Shares and folders underneath a volume are fine.
 - **Time limits.** `search_files` and `delete` stop waiting after 2 minutes, `move_file` after 1 minute, and the call returns an error saying it "timed out". A timeout doesn't prove nothing happened: DSM may still finish a `delete` or `move_file`, and if the error says the NAS "may have started it anyway", the request that starts the operation was given up on without an answer. Check with `get_file_info` / `list_directory` before retrying.
 - **Overwrite is opt-in.** `create_file` and `move_file` default `overwrite: false`. If the user says "replace the existing one", set `overwrite: true` explicitly — don't silently fail and retry.
 - **Trash isn't automatic.** `delete` is permanent unless DSM Recycle Bin is enabled on the share. Mention this if the user is deleting something irreplaceable.
@@ -78,7 +78,7 @@ list_directory(path="/Photos")
 ### "Find all PDFs in /volume1/documents"
 
 ```
-search_files(path="/volume1/documents", pattern="*.pdf")
+search_files(path="/volume1/documents", pattern=".pdf")
 ```
 
 ### "Save these notes to my homes folder"
@@ -96,7 +96,7 @@ If the parent dir doesn't exist, you'll get an error — fall back to `create_di
 ### "Move last month's photos into the archive"
 
 ```
-search_files(path="/Photos", pattern="*.jpg") # to find them
+search_files(path="/Photos", pattern=".jpg") # to find them
 # then per-file:
 move_file(source_path="/Photos/2026-03-01.jpg", destination_path="/Photos/archive/2026-03/2026-03-01.jpg", overwrite=false)
 ```

@@ -626,4 +626,4 @@ _LEVEL_1_ROUTES = {
 }
 # Level 3 added no route: it marks the fix for a file save ending a sign-in.
 # Nor did levels 4 to 6 (the passkey prompt, the log's routine requests, the stuck prompt).
-ROUTES_AT_LEVEL = {level: _LEVEL_1_ROUTES for level in range(1, 7)}
+ROUTES_AT_LEVEL = {level: _LEVEL_1_ROUTES for level in range(1, 8)}

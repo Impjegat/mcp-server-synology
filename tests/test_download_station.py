@@ -1,7 +1,7 @@
 """Real Download Station functionality tests."""
 
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
@@ -255,3 +255,157 @@ def test_get_info_redacts_session_id_from_network_error():
         info = ds.get_info()
 
     assert "LIVE_SID_777" not in info["note"]
+
+
+def test_list_tasks_accepts_dsm_singular_task_payload():
+    """DSM 7.3.2 returns `task` and may use `task_id`/`filename`."""
+    from downloadstation.synology_downloadstation import SynologyDownloadStation
+
+    station = SynologyDownloadStation("https://nas.example.com:5001", "sid")
+    station._make_request = MagicMock(
+        return_value={
+            "total": 1,
+            "task": [
+                {
+                    "task_id": "dbid_1",
+                    "filename": "audit.bin",
+                    "status": "downloading",
+                    "additional": {"detail": {"uri": "https://example.com/audit.bin"}},
+                }
+            ],
+        }
+    )
+
+    result = station.list_tasks()
+
+    assert result["total"] == 1
+    assert result["tasks"][0]["id"] == "dbid_1"
+    assert result["tasks"][0]["title"] == "audit.bin"
+    assert result["tasks"][0]["uri"] == "https://example.com/audit.bin"
+
+
+def test_create_task_starts_download_instead_of_preview_list():
+    """Direct MCP creation must use create_list=false and return the materialized task ID."""
+    from downloadstation.synology_downloadstation import SynologyDownloadStation
+
+    station = SynologyDownloadStation("https://nas.example.com:5001", "sid")
+    station._check_destination_exists = MagicMock(return_value=True)
+    station._make_request = MagicMock(
+        side_effect=[
+            {},
+            {},
+            {
+                "total": 1,
+                "task": [
+                    {
+                        "id": "dbid_2",
+                        "title": "audit.bin",
+                        "additional": {"detail": {"uri": "https://example.com/audit.bin"}},
+                    }
+                ],
+            },
+        ]
+    )
+
+    result = station.create_task(
+        "https://example.com/audit.bin",
+        destination="downloads",
+    )
+
+    create_call = station._make_request.call_args_list[1]
+    assert create_call.args == ("SYNO.DownloadStation2.Task", "2", "create")
+    assert create_call.kwargs["create_list"] == "false"
+    assert create_call.kwargs["url"] == '["https://example.com/audit.bin"]'
+    assert result["task_id"] == ["dbid_2"]
+
+
+def test_create_task_returns_only_new_destination_match():
+    """An existing URI match must never be returned as the newly created task."""
+    from downloadstation.synology_downloadstation import SynologyDownloadStation
+
+    uri = "https://example.com/audit.bin"
+
+    def raw_task(task_id, destination):
+        return {
+            "id": task_id,
+            "title": "audit.bin",
+            "additional": {"detail": {"uri": uri, "destination": destination}},
+        }
+
+    station = SynologyDownloadStation("https://nas.example.com:5001", "sid")
+    station._check_destination_exists = MagicMock(return_value=True)
+    station._make_request = MagicMock(
+        side_effect=[
+            {"total": 1, "task": [raw_task("existing", "downloads")]},
+            {},
+            {
+                "total": 3,
+                "task": [
+                    raw_task("existing", "downloads"),
+                    raw_task("new-other", "archive"),
+                    raw_task("new-requested", "downloads"),
+                ],
+            },
+        ]
+    )
+
+    result = station.create_task(uri, destination="downloads")
+
+    assert result["task_id"] == ["new-requested"]
+
+
+def test_create_task_does_not_reuse_existing_uri_id():
+    """If no new ID appears, preserve success without inventing task_id."""
+    from downloadstation.synology_downloadstation import SynologyDownloadStation
+
+    uri = "https://example.com/audit.bin"
+    existing = {
+        "id": "existing",
+        "title": "audit.bin",
+        "additional": {"detail": {"uri": uri, "destination": "downloads"}},
+    }
+    task_list = {"total": 1, "task": [existing]}
+
+    station = SynologyDownloadStation("https://nas.example.com:5001", "sid")
+    station._check_destination_exists = MagicMock(return_value=True)
+    station._make_request = MagicMock(side_effect=[task_list, {}, *([task_list] * 20)])
+
+    with patch("time.sleep"):
+        result = station.create_task(uri, destination="downloads")
+
+    assert result == {}
+
+
+def test_task_actions_json_encode_id_arrays_and_boolean():
+    """DSM 7.3.2 expects task IDs as JSON arrays, not comma strings."""
+    from downloadstation.synology_downloadstation import SynologyDownloadStation
+
+    station = SynologyDownloadStation("https://nas.example.com:5001", "sid")
+    station._make_request = MagicMock(return_value={})
+
+    station.pause_tasks(["dbid_1", "dbid_2"])
+    station.resume_tasks(["dbid_1", "dbid_2"])
+    station.delete_tasks(["dbid_1", "dbid_2"], force_complete=True)
+
+    pause, resume, delete = station._make_request.call_args_list
+    assert pause.kwargs == {"id": '["dbid_1", "dbid_2"]'}
+    assert resume.kwargs == {"id": '["dbid_1", "dbid_2"]'}
+    assert delete.kwargs == {
+        "id": '["dbid_1", "dbid_2"]',
+        "force_complete": "true",
+    }
+
+
+def test_a_failed_look_for_the_new_task_does_not_undo_the_success():
+    """The download exists by then: an error, even a lost session, would read as
+    "not created" and invite a second one."""
+    from broker.errors import AuthenticationRequired
+    from downloadstation.synology_downloadstation import SynologyDownloadStation
+
+    station = SynologyDownloadStation("https://nas.example.com:5001", "sid")
+    station._check_destination_exists = MagicMock(return_value=True)
+    station._make_request = MagicMock(side_effect=[{"tasks": []}, {}, AuthenticationRequired()])
+
+    assert station.create_task("https://example.com/a.bin", destination="downloads") == {}
+    methods = [call.args[2] for call in station._make_request.call_args_list]
+    assert methods == ["list", "create", "list"]

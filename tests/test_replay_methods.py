@@ -31,6 +31,7 @@ CHANGES = frozenset(
         "rename",
         "restart",
         "resume",
+        "save",
         "set",
         "set_by_user_group",
         "start",

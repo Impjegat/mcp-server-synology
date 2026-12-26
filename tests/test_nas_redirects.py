@@ -299,7 +299,7 @@ class TestDownloadStation:
             lambda: download_station.create_task("https://files.example.test/a.iso", "downloads")
         )
         assert fake.hosts() == {NAS_HOST}
-        assert len(fake.to(NAS_HOST)) == 2  # the destination check, then the one create
+        assert len(fake.to(NAS_HOST)) == 3  # the destination check, the task list, the one create
         assert _is_refusal(error)
 
     def test_r03_a_destination_check_redirect_is_not_read_as_a_missing_folder(

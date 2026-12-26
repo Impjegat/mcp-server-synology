@@ -2403,7 +2403,7 @@ class SynologyMCPServer:
                         },
                         "pattern": {
                             "type": "string",
-                            "description": "Search pattern (supports wildcards like *.txt)",
+                            "description": "Text the name must contain, e.g. .pdf (upper and lower case are the same; wildcards such as * have no meaning)",
                         },
                     },
                     "required": ["path", "pattern"],
@@ -2474,7 +2474,7 @@ class SynologyMCPServer:
                         },
                         "destination_path": {
                             "type": "string",
-                            "description": "Destination path - can be a directory or full path with new name (must start with /)",
+                            "description": "An existing folder to move into, or the full new path including the new name (must start with /)",
                         },
                         "overwrite": {
                             "type": "boolean",

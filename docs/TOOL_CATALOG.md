@@ -68,10 +68,10 @@ Safe examples (the arguments of one call):
 | Browse shared folders | `list_shares` | Lists the shared folders on a NAS. With manual authentication, only the shares this client may reach are shown. | Reads only | Yes | Yes |
 | List a folder | `list_directory` | Lists what is inside a folder, with type, size and dates. Needs `path`. | Reads only | Yes | Yes |
 | File details | `get_file_info` | Size, dates and type of one file or folder. Says plainly when it does not exist. Needs `path`. | Reads only | Yes | Yes |
-| Search files | `search_files` | Finds files and folders whose names match a pattern, inside one folder. A search of a large folder can take a while and is stopped at its time limit. Needs `path`, `pattern`. | Reads only | Yes | Yes |
+| Search files | `search_files` | Finds files and folders whose names contain some text, inside one folder. A search of a large folder can take a while and is stopped at its time limit. Needs `path`, `pattern`. | Reads only | Yes | Yes |
 | Read a file | `get_file_content` | The text of one file. The content goes to the AI application and its provider. Files over the size limit (1,000,000 bytes unless MAX_FILE_CONTENT_SIZE says otherwise) are refused. Needs `path`. Contents go to the AI provider. | Reads only | Yes | Yes |
 | Rename a file or folder | `rename_file` | Gives one file or folder a new name, in the same place. Needs `path`, `new_name`. | Changes things | Yes | No |
-| Move a file or folder | `move_file` | Moves a file or folder to another folder. Needs `source_path`, `destination_path`. | Changes things | Yes | No |
+| Move a file or folder | `move_file` | Moves a file or folder to another folder, or to a new path and name. Needs `source_path`, `destination_path`. | Changes things | Yes | No |
 | Create a file | `create_file` | Creates a new file with the text it is given. Needs `path`. | Changes things | Yes | No |
 | Create a folder | `create_directory` | Creates a new folder inside an existing one. Needs `folder_path`, `name`. | Changes things | Yes | No |
 | Delete a file or folder | `delete` | Deletes a file, or a folder and everything in it. This server cannot undo it. Needs `path`. | Deletes data | Yes | No |
@@ -81,7 +81,7 @@ Safe examples (the arguments of one call):
 - `list_shares`: `{"nas_name": "nas1"}`
 - `list_directory`: `{"nas_name": "nas1", "path": "/Shared/Documents"}`
 - `get_file_info`: `{"nas_name": "nas1", "path": "/Shared/Documents/report.txt"}`
-- `search_files`: `{"nas_name": "nas1", "path": "/Shared/Documents", "pattern": "*.pdf"}`
+- `search_files`: `{"nas_name": "nas1", "path": "/Shared/Documents", "pattern": ".pdf"}`
 - `get_file_content`: `{"nas_name": "nas1", "path": "/Shared/Documents/notes.txt"}`
 
 ## Downloads

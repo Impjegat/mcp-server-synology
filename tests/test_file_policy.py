@@ -907,7 +907,7 @@ class TestFileStationSearch:
         list_call = next(
             c for c in station.fake.calls if c[:2] == ("SYNO.FileStation.Search", "list")
         )
-        assert list_call[2]["additional"] == '["real_path"]'
+        assert json.loads(list_call[2]["additional"]) == ["size", "real_path"]
 
     def test_a_search_outside_a_root_never_starts(self, station):
         with pytest.raises(AuthorizationDenied):
@@ -921,7 +921,7 @@ class TestFileStationSearch:
         list_call = next(
             c for c in fs._make_request.calls if c[:2] == ("SYNO.FileStation.Search", "list")
         )
-        assert "additional" not in list_call[2]
+        assert json.loads(list_call[2]["additional"]) == ["size"]
 
 
 class TestFileStationWrites:
@@ -940,6 +940,7 @@ class TestFileStationWrites:
             lambda fs: fs.move_file("/docs/a.txt", "/music/a.txt"),
             lambda fs: fs.move_file("/music/a.txt", "/docs/a.txt"),
             lambda fs: fs.move_file("/docs/link", "/docs/a2.txt"),
+            lambda fs: fs.move_file("/docs/sub/a.txt", "/docs/sub/.env"),
         ],
     )
     def test_a_refused_change_never_reaches_the_nas(self, station, call):

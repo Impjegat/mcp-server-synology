@@ -142,11 +142,9 @@ class FakeDSM:
             return {"shares": self.shares}
         if (api, method) == ("SYNO.FileStation.Search", "start"):
             return {"taskid": "task-1"}
-        if (api, method) == ("SYNO.FileStation.Search", "status"):
-            return {"finished": True}
         if (api, method) == ("SYNO.FileStation.Search", "list"):
-            return {"files": self.hits}
-        if method == "stop":
+            return {"finished": True, "files": self.hits}
+        if method in ("stop", "clean"):
             return {}
         return {}
 

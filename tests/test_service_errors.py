@@ -348,6 +348,10 @@ _A_FILE = dsm_ok(
 )
 
 
+_A_FOLDER = dsm_ok({"files": [{"name": "sub", "path": "/docs/sub", "isdir": True}]})
+_MISSING = dsm_ok({"files": [{"code": 408, "path": "/docs/sub/a.txt"}]})
+
+
 class TestFileStationRepeatsReadsOnly:
     @pytest.mark.parametrize(
         "call,key",
@@ -371,7 +375,9 @@ class TestFileStationRepeatsReadsOnly:
     def test_r11_a_change_is_sent_once_the_session_is_renewed_and_the_caller_told(
         self, renewals, monkeypatch, call, key
     ):
-        nas = ScriptedNas({key: dsm_error(119), GETINFO: _A_FILE}).install(monkeypatch)
+        # A move looks at the folder it goes to, then for the name in it.
+        script = {key: dsm_error(119), GETINFO: [_A_FOLDER, _MISSING]}
+        nas = ScriptedNas(script).install(monkeypatch)
         fs = _fs()
 
         with pytest.raises(Exception) as error:
@@ -557,9 +563,9 @@ class TestASearchIsARead:
     method alone cannot say; the API it is sent to does."""
 
     SEARCH = {
-        ("SYNO.FileStation.Search", "status"): dsm_ok({"finished": True}),
-        ("SYNO.FileStation.Search", "list"): dsm_ok({"files": []}),
+        ("SYNO.FileStation.Search", "list"): dsm_ok({"finished": True, "total": 0, "files": []}),
         ("SYNO.FileStation.Search", "stop"): dsm_ok({}),
+        ("SYNO.FileStation.Search", "clean"): dsm_ok({}),
     }
 
     def test_a_search_that_finds_the_session_gone_is_repeated_once(self, renewals, monkeypatch):

@@ -32,6 +32,7 @@ READ_ONLY_METHODS = frozenset(
         "list",
         "list_by_user",
         "list_share",
+        "load",
         "load_info",
         "search",
         "status",

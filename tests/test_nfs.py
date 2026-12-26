@@ -1,5 +1,6 @@
 """NFS management module tests."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -166,8 +167,6 @@ def test_create_share_wire_format_matches_dsm_7_3_2():
     `name`, with the X-SYNO-TOKEN header for CSRF. This test pins that
     wire format so a future refactor can't silently regress it.
     """
-    import json
-
     from nfs.synology_nfs import SynologyNFS
 
     nfs = SynologyNFS(
@@ -218,3 +217,114 @@ def test_create_share_wire_format_matches_dsm_7_3_2():
     }
 
     print("✅ create_share wire format matches DSM 7.3.2 requirement")
+
+
+def test_nfs_set_permission_wire_format_matches_dsm_7_3_2():
+    """NFS rules use DSM's SharePrivilege load/save API and preserve other clients."""
+    from nfs.synology_nfs import SynologyNFS
+
+    nfs = SynologyNFS(
+        "https://nas.example.com:5001",
+        "sid_xyz",
+        verify_ssl=False,
+        syno_token="tok_abc",
+    )
+    existing_rule = {
+        "client": "192.0.2.2",
+        "privilege": "rw",
+        "root_squash": "root",
+        "async": True,
+        "insecure": False,
+        "crossmnt": False,
+        "security_flavor": {"sys": True},
+    }
+    load_response = MagicMock()
+    load_response.json.return_value = {
+        "success": True,
+        "data": {"rule": [existing_rule]},
+    }
+    load_response.raise_for_status = MagicMock()
+    save_response = MagicMock()
+    save_response.json.return_value = {"success": True, "data": {}}
+    save_response.raise_for_status = MagicMock()
+
+    with (
+        patch("utils.synology_api.requests.get", return_value=load_response) as get,
+        patch("utils.synology_api.requests.post", return_value=save_response) as post,
+    ):
+        result = nfs.set_nfs_permission(
+            "audit",
+            "192.0.2.1",
+            privilege="readonly",
+            squash="root_squash",
+            security="sys",
+        )
+
+    assert result["success"] is True
+    load_data = get.call_args.kwargs["params"]
+    assert load_data["api"] == "SYNO.Core.FileServ.NFS.SharePrivilege"
+    assert load_data["method"] == "load"
+    assert load_data["share_name"] == "audit"
+
+    save_data = post.call_args.kwargs["data"]
+    assert save_data["api"] == "SYNO.Core.FileServ.NFS.SharePrivilege"
+    assert save_data["method"] == "save"
+    assert save_data["share_name"] == "audit"
+    assert post.call_args.kwargs["headers"]["X-SYNO-TOKEN"] == "tok_abc"
+    assert json.loads(save_data["rule"]) == [
+        existing_rule,
+        {
+            "client": "192.0.2.1",
+            "privilege": "ro",
+            "root_squash": "guest",
+            "async": True,
+            "insecure": False,
+            "crossmnt": False,
+            "security_flavor": {
+                "sys": True,
+                "kerberos": False,
+                "kerberos_integrity": False,
+                "kerberos_privacy": False,
+            },
+        },
+    ]
+
+
+@pytest.mark.parametrize("data", [{}, {"rule": {}}, {"rule": ["malformed"]}])
+def test_nfs_set_permission_rejects_malformed_existing_rules(data):
+    """Malformed load data must never be replaced by a one-rule save."""
+    from nfs.synology_nfs import SynologyNFS
+
+    nfs = SynologyNFS("https://nas.example.com:5001", "sid")
+    nfs._api_call = MagicMock(return_value={"success": True, "data": data})
+
+    result = nfs.set_nfs_permission("audit", "192.0.2.1")
+
+    assert result == {
+        "success": False,
+        "error": {
+            "code": "invalid_response",
+            "message": "DSM returned malformed NFS rule data; no changes were saved",
+        },
+    }
+    nfs._api_call.assert_called_once_with(
+        "SYNO.Core.FileServ.NFS.SharePrivilege",
+        "load",
+        extra_params={"share_name": "audit"},
+    )
+
+
+def test_nfs_set_permission_replaces_the_rule_of_the_same_client():
+    from nfs.synology_nfs import SynologyNFS
+
+    nfs = SynologyNFS("https://nas.example.com:5001", "sid")
+    old = [{"client": "192.0.2.1", "privilege": "ro"}, {"client": "192.0.2.2"}]
+    nfs._api_call = MagicMock(return_value={"success": True, "data": {"rule": old}})
+
+    nfs.set_nfs_permission("audit", "192.0.2.1", privilege="readwrite")
+
+    saved = json.loads(nfs._api_call.call_args.kwargs["extra_params"]["rule"])
+    assert [(r["client"], r.get("privilege")) for r in saved] == [
+        ("192.0.2.2", None),
+        ("192.0.2.1", "rw"),
+    ]

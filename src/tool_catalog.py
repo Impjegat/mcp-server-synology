@@ -201,9 +201,9 @@ CATALOG: Dict[str, ToolEntry] = {
     "search_files": _e(
         "Search files",
         "files",
-        "Finds files and folders whose names match a pattern, inside one folder. A search of a large "
+        "Finds files and folders whose names contain some text, inside one folder. A search of a large "
         "folder can take a while and is stopped at its time limit.",
-        {**_NAS, "path": _DOCS, "pattern": "*.pdf"},
+        {**_NAS, "path": _DOCS, "pattern": ".pdf"},
     ),
     "get_file_content": _e(
         "Read a file",
@@ -221,7 +221,7 @@ CATALOG: Dict[str, ToolEntry] = {
     "move_file": _e(
         "Move a file or folder",
         "files",
-        "Moves a file or folder to another folder.",
+        "Moves a file or folder to another folder, or to a new path and name.",
     ),
     "create_file": _e(
         "Create a file",

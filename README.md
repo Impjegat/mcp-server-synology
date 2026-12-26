@@ -244,9 +244,9 @@ Every tool also has a plain-language title and a category: see [`docs/TOOL_CATAL
   - `path` (required): Directory path starting with `/`
 - **`get_file_info`** - Get detailed file/directory information
   - `path` (required): File path starting with `/`
-- **`search_files`** - Search files matching pattern (waiting for the search is limited to 2 minutes, so the call takes at most 140 s in all — see [Time limits](#time-limits))
+- **`search_files`** - Search a folder and everything under it by name (waiting for the search is limited to 2 minutes, so the call takes at most 140 s in all — see [Time limits](#time-limits))
   - `path` (required): Search directory
-  - `pattern` (required): Search pattern (e.g., `*.pdf`)
+  - `pattern` (required): Text the name must contain (e.g., `.pdf`). Upper and lower case are the same, and wildcards such as `*` have no meaning to DSM
 - **`get_file_content`** - Read a text file's contents (sent to the MCP client's AI provider)
   - `path` (required): File path starting with `/`
   - Refuses files larger than `MAX_FILE_CONTENT_SIZE` (default 1,000,000 bytes), checked via file metadata before downloading
@@ -259,13 +259,13 @@ Every tool also has a plain-language title and a category: see [`docs/TOOL_CATAL
   - `name` (required): New directory name
   - `force_parent` (optional): Create parent directories if needed (default: false)
 - **`delete`** - Delete files or directories (auto-detects type; limited to 2 minutes, at most 125 s in all — see [Time limits](#time-limits))
-  - `path` (required): File/directory path starting with `/`
+  - `path` (required): File/directory path starting with `/`. A whole shared folder is refused
 - **`rename_file`** - Rename files or directories
   - `path` (required): Current file path
   - `new_name` (required): New filename
-- **`move_file`** - Move files to new location (limited to 1 minute, at most 65 s in all — see [Time limits](#time-limits))
+- **`move_file`** - Move files to new location (limited to 1 minute, at most 70 s in all — see [Time limits](#time-limits))
   - `source_path` (required): Source file path
-  - `destination_path` (required): Destination path
+  - `destination_path` (required): An existing folder to move into, or the full new path with a new name
   - `overwrite` (optional): Overwrite existing files
 
 #### Time limits
@@ -274,9 +274,9 @@ Every tool also has a plain-language title and a category: see [`docs/TOOL_CATAL
 
 | Tool | Limit | Also allowed | Longest a call can take |
 |---|---|---|---|
-| `search_files` | 120 s | up to 15 s to fetch the results of a search that finished, then up to 5 s to stop the task | 140 s |
+| `search_files` | 120 s | up to 15 s to fetch further pages of results once the search has finished, then up to 5 s to stop the task | 140 s |
 | `delete` | 120 s (includes the initial lookup of the path) | up to 5 s to stop the task after a failure | 125 s |
-| `move_file` | 60 s | up to 5 s to stop the task after a failure | 65 s |
+| `move_file` | 60 s | after a failure, up to 5 s to stop the task and up to 5 s to put back the old name; after a success, up to 5 s to check the result | 70 s |
 
 A timed-out call does not prove the operation did not happen: DSM may still finish a `delete` or `move_file` whose status request ran out of time. If the request that *starts* a delete or move is itself given up on, the error says so ("The NAS may have started it anyway — check … before retrying"), because no task id ever came back to stop. `delete` looks the path up for at most 15 s, so that lookup can never use up the time the start request needs. Check the NAS before retrying.
 
@@ -649,7 +649,7 @@ The MCP server supports DSM accounts with 2FA enabled. There are two ways to use
 // Search for PDFs
 {
   "path": "/volume1/documents", 
-  "pattern": "*.pdf"
+  "pattern": ".pdf"
 }
 
 // Create new file
