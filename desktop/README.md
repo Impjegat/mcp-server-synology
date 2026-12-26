@@ -123,6 +123,8 @@ These need the broker's account, its certificate and your passkey, so they were 
 
 ## Building
 
+GitHub builds it: `.github/workflows/desktop-app.yml` tests and builds the app on a Windows runner for every change to `desktop/` on `main` (or by hand, *Actions > Desktop app > Run workflow*), and the run's **synology-broker** artifact holds the `.exe`, its SHA-256 and the commit it was built from. To build it yourself instead:
+
 Needs Rust (`rustup`, stable MSVC), the Visual Studio *C++ build tools*, Node and git. From this folder:
 
 ```bash
