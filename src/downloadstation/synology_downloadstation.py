@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -33,6 +34,11 @@ _UNSUPPORTED_CODES = frozenset({"102", "103", "104"})
 _UNCERTAIN = (
     "It is unclear whether the download was created; check the task list before trying again."
 )
+
+
+# How long to look for the task a create made, when DSM does not name it.
+_NEW_TASK_CHECKS = 10
+_NEW_TASK_INTERVAL = 0.5
 
 
 class DownloadStationAPIError(Exception):
@@ -304,12 +310,17 @@ class SynologyDownloadStation:
                 return {"total": 0, "offset": offset, "tasks": []}
 
         tasks = []
-        for task in data.get("tasks", []):
+        # DSM 7.3.2 names the list `task`, and may name its fields `task_id` and
+        # `filename`.
+        raw_tasks = data.get("tasks")
+        if raw_tasks is None:
+            raw_tasks = data.get("task") or []
+        for task in raw_tasks:
             task_info = {
-                "id": task.get("id"),
+                "id": task.get("id") or task.get("task_id"),
                 "type": task.get("type"),
                 "username": task.get("username"),
-                "title": task.get("title"),
+                "title": task.get("title") or task.get("filename"),
                 "size": task.get("size"),
                 "status": task.get("status"),
                 "status_extra": task.get("status_extra", {}),
@@ -419,7 +430,9 @@ class SynologyDownloadStation:
         params = {
             "type": "url",
             "destination": destination,
-            "create_list": "true",
+            # "true" only makes a preview list that DSM's own page confirms
+            # afterwards: it answers success and downloads nothing.
+            "create_list": "false",
             "url": json.dumps([uri]),  # URL as JSON array
         }
 
@@ -429,6 +442,8 @@ class SynologyDownloadStation:
         if password:
             params["password"] = password
 
+        known_ids = self._task_ids_for(uri)
+
         try:
             logger.debug("Creating task with real NAS format")
             logger.debug(f"URI: {uri}")
@@ -437,10 +452,6 @@ class SynologyDownloadStation:
             data = self._make_request(self.task_api, self.task_version, "create", **params)
 
             logger.info("Task created successfully!")
-            logger.debug(f"Task IDs: {data.get('task_id', [])}")
-            logger.debug(f"List IDs: {data.get('list_id', [])}")
-
-            return data
 
         except _PASS_THROUGH:
             raise
@@ -462,6 +473,47 @@ class SynologyDownloadStation:
                     "permission to create downloads."
                 )
             )
+
+        # DSM 7.3.2 does not always say which task it made, so look for it.
+        if not data.get("task_id") and known_ids is not None:
+            new_id = self._find_new_task(uri, destination, known_ids)
+            if new_id:
+                data = {**data, "task_id": [new_id]}
+        return data
+
+    def _task_ids_for(self, uri: str) -> Optional[set]:
+        """The ids of the tasks there already are for `uri`, or None if the list
+        cannot be read, in which case a new task is not looked for either."""
+        try:
+            tasks = self.list_tasks(limit=100)["tasks"]
+        except _PASS_THROUGH:
+            raise
+        except Exception as e:
+            logger.warning(self._redact(f"Could not list tasks before creating one: {e}"))
+            return None
+        return {task["id"] for task in tasks if task.get("id") and task.get("uri") == uri}
+
+    def _find_new_task(self, uri: str, destination: str, known_ids: set) -> Optional[str]:
+        """The id of the task just made for `uri`, or None if it does not show up
+        in time. The download exists whatever happens here, so nothing is raised:
+        an error would read as "not created" and invite a second one."""
+        for attempt in range(_NEW_TASK_CHECKS):
+            if attempt:
+                time.sleep(_NEW_TASK_INTERVAL)
+            try:
+                tasks = self.list_tasks(limit=100)["tasks"]
+            except Exception as e:
+                logger.warning(self._redact(f"Task created, but its id was not found: {e}"))
+                return None
+            new = [
+                task
+                for task in tasks
+                if task.get("id") and task["id"] not in known_ids and task.get("uri") == uri
+            ]
+            here = [task for task in new if task.get("destination") == destination]
+            if here or new:
+                return (here or new)[0]["id"]
+        return None
 
     def _create_task_older_form(
         self,
@@ -499,17 +551,20 @@ class SynologyDownloadStation:
 
     def delete_tasks(self, task_ids: List[str], force_complete: bool = False) -> Dict[str, Any]:
         """Delete download tasks."""
-        params = {"id": ",".join(task_ids), "force_complete": force_complete}
+        params = {
+            "id": json.dumps(task_ids),
+            "force_complete": json.dumps(force_complete),
+        }
         return self._make_request(self.task_api, self.task_version, "delete", **params)
 
     def pause_tasks(self, task_ids: List[str]) -> Dict[str, Any]:
         """Pause download tasks."""
-        params = {"id": ",".join(task_ids)}
+        params = {"id": json.dumps(task_ids)}
         return self._make_request(self.task_api, self.task_version, "pause", **params)
 
     def resume_tasks(self, task_ids: List[str]) -> Dict[str, Any]:
         """Resume download tasks."""
-        params = {"id": ",".join(task_ids)}
+        params = {"id": json.dumps(task_ids)}
         return self._make_request(self.task_api, self.task_version, "resume", **params)
 
     def get_statistics(self) -> Dict[str, Any]:

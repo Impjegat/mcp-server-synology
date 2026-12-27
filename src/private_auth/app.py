@@ -78,7 +78,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      meant to. No new page; raised so the app offers Update Broker for it.
 #   6: The passkey step no longer gets stuck behind the browser's own error box after a
 #      sign-in ends. No new page; raised so the app offers Update Broker for it.
-PRIVATE_PAGE_LEVEL = 6
+#   7: File search works on DSM 7.3.2, with other NAS fixes taken from the original
+#      project. No new page; raised so the app offers Update Broker for it.
+PRIVATE_PAGE_LEVEL = 7
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This

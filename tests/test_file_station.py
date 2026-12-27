@@ -1,5 +1,6 @@
 """File Station functionality tests."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -494,9 +495,9 @@ def test_search_files_times_out_instead_of_polling_forever(monkeypatch):
     def fake_make_request(api, version, method, use_post=False, **params):
         if method == "start":
             return {"taskid": "task123"}
-        if method == "status":
-            return {"finished": False}  # never finishes
-        if method == "stop":
+        if method == "list":
+            return {"finished": False, "total": 0, "files": []}  # never finishes
+        if method in ("stop", "clean"):
             return {}
         raise AssertionError(f"unexpected method {method}")
 
@@ -512,17 +513,17 @@ def test_search_files_still_returns_results_when_it_finishes_in_time(monkeypatch
 
     fs = SynologyFileStation("https://nas.example.test:5001", "sid")
 
-    calls = {"status_calls": 0}
+    calls = {"list_calls": 0}
+    hit = {"name": "a.txt", "path": "/share/a.txt", "isdir": False, "additional": {"size": 3}}
 
     def fake_make_request(api, version, method, use_post=False, **params):
         if method == "start":
             return {"taskid": "task123"}
-        if method == "status":
-            calls["status_calls"] += 1
-            return {"finished": calls["status_calls"] >= 2}
         if method == "list":
-            return {"files": [{"name": "a.txt", "path": "/share/a.txt", "isdir": False, "size": 3}]}
-        if method == "stop":
+            calls["list_calls"] += 1
+            done = calls["list_calls"] >= 2
+            return {"finished": done, "total": int(done), "files": [hit] if done else []}
+        if method in ("stop", "clean"):
             return {}
         raise AssertionError(f"unexpected method {method}")
 
@@ -755,6 +756,14 @@ def test_get_file_content_size_cap_fires_against_a_realistic_dsm_response(monkey
 # ---------------------------------------------------------------------------
 
 
+def _lookup(path):
+    """What `getinfo` says of a NAS holding only the file /share/a.txt and the
+    folder /share/dest."""
+    if path not in ("/share/a.txt", "/share/dest"):
+        return {"files": [{"code": 408, "path": path}]}
+    return {"files": [{"name": path[7:], "path": path, "isdir": path == "/share/dest"}]}
+
+
 def _dsm_reply(data):
     """A stand-in `requests` response carrying a successful DSM payload."""
     from unittest.mock import MagicMock
@@ -797,18 +806,18 @@ def test_polling_never_outlives_its_time_limit(
     def fake_get(url, params=None, timeout=None, **kwargs):
         request_api, method = params["api"], params["method"]
         sent.append((request_api, method, timeout, clock.now))
-        if request_api == "SYNO.FileStation.List":  # delete()'s lookup
-            return _dsm_reply({"files": [{"name": "a.txt", "path": "/share/a.txt"}]})
+        if request_api == "SYNO.FileStation.List":  # looking the paths up
+            return _dsm_reply(_lookup(params["path"]))
         if method == "start":
             clock.advance(start_seconds)
             return _dsm_reply({"taskid": "task123"})
-        if method == "status":
+        if method in ("status", "list"):
             if timeout < 14:
                 clock.advance(timeout)
                 raise requests.ReadTimeout("read timed out")
             clock.advance(14)
-            return _dsm_reply({"finished": False})  # never finishes
-        if method == "stop":
+            return _dsm_reply({"finished": False, "total": 0})  # never finishes
+        if method in ("stop", "clean"):
             return _dsm_reply({})
         raise AssertionError(f"unexpected method {method}")
 
@@ -821,17 +830,17 @@ def test_polling_never_outlives_its_time_limit(
     # The limit is honoured: reported at the limit, not limit + one request.
     assert clock.now <= limit_seconds
     # No request was allowed to run past the limit...
-    worked = [(t, at) for _, m, t, at in sent if m not in ("stop",)]
+    worked = [(t, at) for _, m, t, at in sent if m not in ("stop", "clean")]
     assert all(at + t <= limit_seconds + 1e-9 for t, at in worked)
     # ...and the last poll really was cut short, not a full 15 s one.
-    assert min(t for _, m, t, _ in sent if m == "status") < 14
+    assert min(t for _, m, t, _ in sent if m in ("status", "list")) < 14
     # Cleanup still runs, with its own small allowance.
     stops = [t for _, m, t, _ in sent if m == "stop"]
     assert len(stops) == 1 and stops[0] <= 5
     assert clock.now + stops[0] <= max_total_seconds
 
 
-@pytest.mark.parametrize("blocking_method", ["start", "status"])
+@pytest.mark.parametrize("blocking_method", ["start", "list"])
 def test_a_request_that_never_answers_is_abandoned_at_the_deadline(monkeypatch, blocking_method):
     """A `requests` timeout limits each connect and each read, not the whole
     exchange: a server that keeps trickling bytes can outlast it. So the wait
@@ -852,7 +861,7 @@ def test_a_request_that_never_answers_is_abandoned_at_the_deadline(monkeypatch, 
             release.wait(5)  # a server trickling bytes: never finishes in time
         if method == "start":
             return _dsm_reply({"taskid": "task123"})
-        return _dsm_reply({"finished": False})
+        return _dsm_reply({"finished": False, "total": 0})
 
     monkeypatch.setattr("filestation.synology_filestation.requests.get", fake_get)
 
@@ -904,7 +913,7 @@ def test_a_start_request_abandoned_at_the_deadline_says_the_outcome_is_unknown(
         sent.append(params["method"])
         if params["method"] == "start":
             release.wait(5)  # the start request never answers in time
-        return _dsm_reply({"files": [{"name": "a.txt", "path": "/share/a.txt"}]})
+        return _dsm_reply(_lookup(params["path"]))
 
     monkeypatch.setattr("filestation.synology_filestation.requests.get", fake_get)
 
@@ -957,7 +966,7 @@ def test_delete_looks_the_path_up_for_no_longer_than_an_ordinary_request(monkeyp
 
 def test_the_results_of_a_search_get_their_own_allowance(monkeypatch):
     """A search that finishes just inside its limit must not be thrown away
-    because almost no time is left to read the results."""
+    because almost no time is left to read the rest of the results."""
     from filestation.synology_filestation import SynologyFileStation
 
     monkeypatch.setattr("filestation.synology_filestation._SEARCH_LIMIT", 10)
@@ -967,22 +976,23 @@ def test_the_results_of_a_search_get_their_own_allowance(monkeypatch):
 
     def fake_get(url, params=None, timeout=None, **kwargs):
         method = params["method"]
-        timeouts[method] = timeout
+        timeouts[method, params.get("offset")] = timeout
         if method == "start":
             return _dsm_reply({"taskid": "task123"})
-        if method == "status":
-            clock.advance(9)  # finishes with 1 s of the 10 s budget left
-            return _dsm_reply({"finished": True})
         if method == "list":
-            return _dsm_reply({"files": [{"name": "a.txt", "path": "/share/a.txt"}]})
+            offset = params["offset"]
+            if offset == 0:
+                clock.advance(9)  # finishes with 1 s of the 10 s budget left
+            hit = {"name": f"{offset}.txt", "path": f"/share/{offset}.txt"}
+            return _dsm_reply({"finished": True, "total": 2, "files": [hit]})
         return _dsm_reply({})
 
     monkeypatch.setattr("filestation.synology_filestation.requests.get", fake_get)
     monkeypatch.setattr("filestation.synology_filestation.time", clock)
 
-    assert fs.search_files("/share", "*.txt")[0]["name"] == "a.txt"
-    assert timeouts["list"] == 15  # not the 1 s that was left of the search budget
-    assert timeouts["stop"] <= 5
+    assert [hit["name"] for hit in fs.search_files("/share", "txt")] == ["0.txt", "1.txt"]
+    assert timeouts["list", 1] == 15  # not the 1 s that was left of the search budget
+    assert timeouts["stop", None] <= 5
 
 
 def test_a_real_network_timeout_is_still_reported_as_a_network_error(monkeypatch):
@@ -1202,3 +1212,176 @@ def test_get_file_content_closes_the_response_if_the_stream_fails_midway(monkeyp
         _download_with(monkeypatch, response)
 
     assert response.closed
+
+
+# ---------------------------------------------------------------------------
+# Against a small NAS that behaves as DSM 7.3.2 does
+# ---------------------------------------------------------------------------
+
+
+class _SmallNas:
+    """Stands in for `_make_request`: a dict of paths ("d" a folder, "f" a file),
+    with searches, renames and moves that act on it."""
+
+    def __init__(self, *paths, search=(), dropped=0, fail=None):
+        self.items = {p.rstrip("/"): "d" if p.endswith("/") else "f" for p in paths}
+        self.hits = list(search)
+        self.dropped = dropped  # how many searches DSM drops before one survives
+        self.fail = fail or {}  # (api's last word, method) -> exception to raise
+        self.calls = []
+
+    def __call__(self, api, version, method, use_post=False, *, deadline=None, **params):
+        name = api.rsplit(".", 1)[-1]
+        self.calls.append((name, method, params))
+        if (name, method) in self.fail:
+            raise self.fail[name, method]
+        if (name, method) == ("Search", "start"):
+            return {"taskid": "t1"}
+        if (name, method) == ("Search", "list"):
+            if self.dropped > 0:
+                self.dropped -= 0.5  # asked twice before it is believed
+                return {"finished": True}
+            page = self.hits[params["offset"] : params["offset"] + params["limit"]]
+            return {"finished": True, "total": len(self.hits), "files": page}
+        if (name, method) == ("Search", "status"):
+            raise Exception("Synology API error: 103")
+        if method in ("stop", "clean"):
+            return {}
+        if (name, method) == ("List", "getinfo"):
+            path = params["path"]
+            if path not in self.items:
+                return {"files": [{"code": 408, "path": path}]}
+            isdir = self.items[path] == "d"
+            return {"files": [{"name": path.rsplit("/", 1)[1], "path": path, "isdir": isdir}]}
+        if (name, method) == ("Rename", "rename"):
+            old, new = json.loads(params["path"])[0], json.loads(params["name"])[0]
+            self._relocate(old, f"{old.rsplit('/', 1)[0]}/{new}")
+            return {}
+        if (name, method) == ("CopyMove", "start"):
+            old = json.loads(params["path"])[0]
+            target = f"{params['dest_folder_path']}/{old.rsplit('/', 1)[1]}"
+            assert target not in self.items or params["overwrite"] == "true"
+            self._relocate(old, target)
+            return {"taskid": "t2"}
+        if (name, method) == ("CopyMove", "status"):
+            return {"finished": True}
+        raise AssertionError(f"unexpected {name} {method}")
+
+    def _relocate(self, old, new):
+        self.items[new] = self.items.pop(old)
+
+    def changes(self):
+        wanted = (("Rename", "rename"), ("CopyMove", "start"))
+        return [(name, method) for name, method, _ in self.calls if (name, method) in wanted]
+
+
+def _on(nas, monkeypatch):
+    from filestation.synology_filestation import SynologyFileStation
+
+    monkeypatch.setattr("filestation.synology_filestation.time", _FakeClock())
+    fs = SynologyFileStation("https://nas.example.test:5001", "sid")
+    fs._make_request = nas
+    return fs
+
+
+def _hit(i):
+    return {"name": f"{i}.txt", "path": f"/s/{i}.txt", "isdir": False, "additional": {"size": i}}
+
+
+def test_search_never_asks_for_the_status_dsm_does_not_have(monkeypatch):
+    nas = _SmallNas(search=[_hit(5)])
+    found = _on(nas, monkeypatch).search_files("/s", "txt")
+    assert found == [{"name": "5.txt", "path": "/s/5.txt", "type": "file", "size": 5}]
+    assert ("Search", "status") not in [c[:2] for c in nas.calls]
+    assert [c[1] for c in nas.calls[-2:]] == ["stop", "clean"]
+
+
+def test_search_reads_every_page(monkeypatch):
+    nas = _SmallNas(search=[_hit(i) for i in range(2500)])
+    assert len(_on(nas, monkeypatch).search_files("/s", "txt")) == 2500
+
+
+def test_a_search_dsm_drops_is_started_again(monkeypatch):
+    nas = _SmallNas(search=[_hit(1)], dropped=3)
+    assert len(_on(nas, monkeypatch).search_files("/s", "txt")) == 1
+    assert [c[1] for c in nas.calls].count("start") == 4
+
+
+def test_a_search_dsm_always_drops_is_an_error_not_an_empty_answer(monkeypatch):
+    nas = _SmallNas(dropped=1000)
+    with pytest.raises(Exception, match="dropped the search 20 times"):
+        _on(nas, monkeypatch).search_files("/s", "txt")
+
+
+@pytest.mark.parametrize(
+    "path", ["/photos", "/photos/", "//photos", "/photos/2024/..", "/volume1/photos"]
+)
+def test_a_whole_share_is_never_deleted_or_moved(monkeypatch, path):
+    nas = _SmallNas("/photos/", "/other/", "/volume1/photos/")
+    fs = _on(nas, monkeypatch)
+    with pytest.raises(Exception, match="whole shared folder"):
+        fs.delete(path)
+    with pytest.raises(Exception, match="whole shared folder"):
+        fs.move_file(path, "/other")
+    assert not nas.changes() and all(name != "Delete" for name, _, _ in nas.calls)
+
+
+@pytest.mark.parametrize(
+    "dest,final,steps",
+    [
+        ("/s/b", "/s/b/a.txt", ["CopyMove"]),  # into a folder
+        ("/s/b/a.txt", "/s/b/a.txt", ["CopyMove"]),  # the same, in full
+        ("/s/new.txt", "/s/new.txt", ["Rename"]),  # a new name where it is
+        ("/s/b/new.txt", "/s/b/new.txt", ["Rename", "CopyMove"]),  # both
+        ("/s/b/new", "/s/b/new", ["Rename", "CopyMove"]),  # a name without a dot
+    ],
+)
+def test_move_to_a_folder_or_a_new_full_path(monkeypatch, dest, final, steps):
+    nas = _SmallNas("/s/", "/s/a.txt", "/s/b/")
+    result = _on(nas, monkeypatch).move_file("/s/a.txt", dest)
+    assert result["destination_path"] == final and result["verified"] is True
+    assert set(nas.items) == {"/s", "/s/b", final}
+    assert [name for name, _ in nas.changes()] == steps
+
+
+@pytest.mark.parametrize(
+    "dest,overwrite,message",
+    [
+        ("/s/b", False, "already exists"),
+        ("/s/b/a.txt", False, "already exists"),
+        ("/s/taken.txt", False, "already exists"),
+        ("/s/taken.txt", True, "Cannot replace"),
+        ("/s/nowhere/x.txt", False, "does not exist"),
+        ("/newshare", False, "does not exist"),
+        ("/s", False, "already there"),
+        ("/s/a.txt", False, "itself"),
+        ("/s/a.txt/x", False, "itself"),
+        ("/s/b/taken.txt", False, "in one step"),
+    ],
+)
+def test_a_move_that_cannot_be_done_changes_nothing(monkeypatch, dest, overwrite, message):
+    nas = _SmallNas("/s/", "/s/a.txt", "/s/taken.txt", "/s/b/", "/s/b/a.txt")
+    with pytest.raises(Exception, match=message):
+        _on(nas, monkeypatch).move_file("/s/a.txt", dest, overwrite)
+    assert not nas.changes()
+
+
+def test_overwrite_replaces_the_file_at_the_new_path(monkeypatch):
+    nas = _SmallNas("/s/", "/s/a.txt", "/s/b/", "/s/b/new.txt")
+    _on(nas, monkeypatch).move_file("/s/a.txt", "/s/b/new.txt", overwrite=True)
+    assert set(nas.items) == {"/s", "/s/b", "/s/b/new.txt"}
+
+
+def test_a_failed_move_gets_its_old_name_back(monkeypatch):
+    refused = {("CopyMove", "start"): Exception("Synology API error: 1002")}
+    nas = _SmallNas("/s/", "/s/a.txt", "/s/b/", fail=refused)
+    with pytest.raises(Exception, match="1002"):
+        _on(nas, monkeypatch).move_file("/s/a.txt", "/s/b/new.txt")
+    assert "/s/a.txt" in nas.items
+
+
+def test_a_move_dsm_only_claims_to_have_made_is_an_error(monkeypatch):
+    nas = _SmallNas("/s/", "/s/a.txt", "/s/b/")
+    nas._relocate = lambda old, new: None
+    with pytest.raises(Exception, match="is not there"):
+        _on(nas, monkeypatch).move_file("/s/a.txt", "/s/b")
