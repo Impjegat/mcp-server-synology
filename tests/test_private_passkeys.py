@@ -635,3 +635,5 @@ ROUTES_AT_LEVEL[8] = _LEVEL_1_ROUTES | {
     "POST /api/devices/commit",
     "GET /static/devices.js",
 }
+# Level 9 (a self-signed certificate at an IP address) added none.
+ROUTES_AT_LEVEL[9] = ROUTES_AT_LEVEL[8]

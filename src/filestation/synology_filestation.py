@@ -17,6 +17,7 @@ import requests
 
 from broker.errors import AuthenticationRequired, AuthorizationDenied, RedirectRefused
 from broker.file_policy import FolderGuard
+from utils import nas_tls
 from utils.redact import redact
 from utils.synology_api import (
     raise_if_authentication_required,
@@ -224,7 +225,7 @@ class SynologyFileStation:
 
         def send() -> Any:
             if use_post:
-                response = requests.post(
+                response = nas_tls.post(
                     self.api_url,
                     data=request_params,
                     headers=self._csrf_headers(post=True),
@@ -233,7 +234,7 @@ class SynologyFileStation:
                     allow_redirects=False,
                 )
             else:
-                response = requests.get(
+                response = nas_tls.get(
                     self.api_url,
                     params=request_params,
                     headers=self._csrf_headers(post=False) or None,
@@ -371,7 +372,7 @@ class SynologyFileStation:
         # upload's own fields go in the body, before the file.
         upload_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
         try:
-            response = requests.post(
+            response = nas_tls.post(
                 self._upload_url(api, version, method),
                 data=params,
                 files=files,
@@ -815,7 +816,7 @@ class SynologyFileStation:
 
         try:
             # Use context manager for session to prevent resource leak
-            with requests.Session() as session:
+            with nas_tls.session(self.verify_ssl) as session:
                 with open(temp_file_path, "rb") as payload:
                     # The API and the session go in the address, where DSM
                     # reads them for an upload (see `_upload_url`); with `_sid`
@@ -1186,7 +1187,7 @@ class SynologyFileStation:
         # Use the download API to get file content
         download_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
         try:
-            response = requests.get(
+            response = nas_tls.get(
                 f"{self.base_url}/webapi/entry.cgi",
                 params={
                     "api": "SYNO.FileStation.Download",

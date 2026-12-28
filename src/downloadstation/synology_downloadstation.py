@@ -9,6 +9,7 @@ import requests
 
 from broker.errors import AuthenticationRequired, RedirectRefused, SessionRenewedNotRepeated
 from broker.file_policy import FolderGuard
+from utils import nas_tls
 from utils.redact import redact
 from utils.synology_api import (
     raise_if_authentication_required,
@@ -166,7 +167,7 @@ class SynologyDownloadStation:
         try:
             # Use POST for create operations, GET for others
             if method == "create":
-                response = requests.post(
+                response = nas_tls.post(
                     endpoint_url,
                     data=request_params,
                     headers=headers,
@@ -175,7 +176,7 @@ class SynologyDownloadStation:
                     allow_redirects=False,
                 )
             else:
-                response = requests.get(
+                response = nas_tls.get(
                     endpoint_url,
                     params=request_params,
                     headers=headers,
@@ -619,7 +620,7 @@ class SynologyDownloadStation:
             }
 
             headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
-            response = requests.get(
+            response = nas_tls.get(
                 self.api_url,
                 params=request_params,
                 headers=headers,
@@ -739,7 +740,7 @@ class SynologyDownloadStation:
             }
 
             headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
-            response = requests.get(
+            response = nas_tls.get(
                 self.api_url,
                 params=request_params,
                 headers=headers,

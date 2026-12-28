@@ -12,6 +12,7 @@ from broker.errors import (
     is_session_lost,
 )
 from config import config
+from utils import nas_tls
 from utils.redact import redact
 
 logger = logging.getLogger(__name__)
@@ -226,7 +227,7 @@ class SynologyAPIClient:
 
         try:
             if use_post:
-                resp = requests.post(
+                resp = nas_tls.post(
                     self._api_url,
                     data=params,
                     headers=headers,
@@ -235,7 +236,7 @@ class SynologyAPIClient:
                     allow_redirects=False,
                 )
             else:
-                resp = requests.get(
+                resp = nas_tls.get(
                     self._api_url,
                     params=params,
                     headers=headers,

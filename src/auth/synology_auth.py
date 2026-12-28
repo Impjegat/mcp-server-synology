@@ -10,6 +10,7 @@ import requests
 
 from broker.errors import RedirectRefused
 from config import ManualAuthConfigError, config
+from utils import nas_tls
 from utils.redact import redact
 from utils.synology_api import refuse_redirect
 
@@ -293,7 +294,7 @@ class SynologyAuth:
                 # No redirects: the body is the password and the one-time
                 # code, and a followed redirect would send both to whatever
                 # address the answer names.
-                response = requests.post(
+                response = nas_tls.post(
                     login_url,
                     data=payload,
                     verify=self.verify_ssl,
@@ -570,7 +571,7 @@ class SynologyAuth:
                 # carries `_sid`, and a GET would put it in the URL query
                 # string, visible in DSM's own access log and any
                 # intermediate proxy's log.
-                response = requests.post(
+                response = nas_tls.post(
                     logout_url,
                     data=payload,
                     verify=self.verify_ssl,

@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx2
 import pytest
+import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -21,9 +22,9 @@ from cryptography.x509.oid import NameOID
 from urllib3.connectionpool import HTTPConnectionPool
 
 import config as config_module
+from auth.synology_auth import SynologyAuth
 from broker.policy import DEFAULT_TOOLS, DELETE_TOOLS, WRITE_TOOLS, PolicyError, parse_policy
 from broker.policy_store import PolicyStore
-from private_auth import devices as devices_module
 from private_auth.app import create_private_app
 from private_auth.devices import DeviceService, Probe, probe
 from private_auth.login import LoginService
@@ -31,6 +32,9 @@ from private_auth.settings import SettingsError, SettingsService
 from tests.broker_support import Broker
 from tests.test_private_app import JSON_HEADERS, OK, ORIGIN, Runner, csrf, sign_in
 from tests.test_private_settings import PROOF, ConfirmingOwner
+from utils import nas_tls
+from utils.nas_tls import pin_for
+from utils.synology_api import SynologyAPIClient
 
 # Taken before any fixture replaces it.
 _REAL_URLOPEN = HTTPConnectionPool.urlopen
@@ -90,7 +94,6 @@ class World:
             self.config,
             self.store,
             self.runtime,
-            folder / "nas-certificates",
             prober=self._probe,
             clock=self.broker.clock,
         )
@@ -170,21 +173,16 @@ class TestAdding:
             world.service.prepare(NEW)
 
     def test_an_untrusted_certificate_is_shown_and_kept_for_that_nas_only(self, world):
-        world.answer = Probe("untrusted", "PEM-TEXT", "AA:BB")
+        world.answer = Probe("untrusted", PRINT, "It was issued for synology.")
         changes = world.do(**NEW)
-        assert "SHA-256 fingerprint: AA:BB" in changes[1]
-        entry = world.on_disk()["nas2"]
-        path = world.settings_file.parent / entry["ca_file"]
-        assert path.read_text() == "PEM-TEXT"
-        assert world.config.nas_configs["nas2"]["verify_ssl"] == str(path)
-        assert world.config.verify_for("https://attic.test:5001") == str(path)
+        assert f"SHA-256 fingerprint: {PRINT}" in changes[1]
+        assert "It was issued for synology." in changes[1]
+        assert world.on_disk()["nas2"]["certificate_sha256"] == PRINT
+        pin = "pin-sha256:" + "ab" * 32
+        assert world.config.nas_configs["nas2"]["verify_ssl"] == pin
+        assert world.config.verify_for("https://attic.test:5001") == pin
         assert world.config.verify_for("https://nas1.example.test:5001") is True
-        assert config_module.SynologyConfig().nas_configs["nas2"]["verify_ssl"] == str(path)
-
-    def test_a_certificate_for_another_address_cannot_be_approved(self, world):
-        world.answer = Probe("untrusted", "PEM", "AA", "it was not issued for this address")
-        with pytest.raises(SettingsError, match="not issued"):
-            world.service.prepare(NEW)
+        assert config_module.SynologyConfig().nas_configs["nas2"]["verify_ssl"] == pin
 
     def test_an_id_that_the_policy_still_mentions_is_not_used_again(self, world):
         document = world.policy()
@@ -298,19 +296,20 @@ class TestChanging:
         assert executor._get_base_url({"nas_name": "nas1"}) == "https://10.0.0.9:5001"
 
     def test_a_logout_at_the_old_address_uses_the_certificate_it_had(self, world):
-        world.answer = Probe("untrusted", "PEM", "AA")
+        world.answer = Probe("untrusted", PRINT)
         world.do(action="certificate", nas="nas1")
         own = world.config.nas_configs["nas1"]["verify_ssl"]
         world.answer = Probe("trusted")
         world.do(**{**self.EDIT, "host": "10.0.0.9"})
         assert world.runtime._verify_for("https://nas1.example.test:5001") == own
         assert world.runtime._verify_for("https://10.0.0.9:5001") is True
+        assert "certificate_sha256" not in world.on_disk()["nas1"]
 
     def test_a_renewed_certificate_can_be_approved(self, world):
         assert world.do(action="certificate", nas="nas1") == []
-        world.answer = Probe("untrusted", "PEM-2", "CC:DD")
-        assert "CC:DD" in world.do(action="certificate", nas="nas1")[1]
-        assert world.on_disk()["nas1"]["ca_file"].startswith("nas-certificates/nas1-")
+        world.answer = Probe("untrusted", PRINT)
+        assert PRINT in world.do(action="certificate", nas="nas1")[1]
+        assert world.on_disk()["nas1"]["certificate_sha256"] == PRINT
 
     def test_the_file_before_the_change_is_kept(self, world):
         before = world.settings_file.read_text()
@@ -463,7 +462,10 @@ class TestPolicyFile:
             self.parse(world, **changes)
 
 
-def certificate(path, *names):
+PRINT = ":".join(["AB"] * 32)
+
+
+def certificate(path, *names, days=30):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synology")])
     today = datetime.datetime.now(datetime.timezone.utc)
@@ -473,8 +475,8 @@ def certificate(path, *names):
         .issuer_name(subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(today - datetime.timedelta(days=1))
-        .not_valid_after(today + datetime.timedelta(days=30))
+        .not_valid_before(today - datetime.timedelta(days=90))
+        .not_valid_after(today + datetime.timedelta(days=days))
         .add_extension(x509.SubjectAlternativeName(list(names)), critical=False)
         .sign(key, hashes.SHA256())
     )
@@ -494,18 +496,22 @@ def https(tmp_path):
     """A real HTTPS server on this machine that answers as DSM does."""
     servers = []
 
-    def start(*names, reply=b'{"data": {"SYNO.API.Auth": {}}, "success": true}'):
+    def start(*names, days=30, reply=b'{"data": {"SYNO.API.Auth": {}}, "success": true}'):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                start.requests.append(self.command)
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(reply)
+
+            do_POST = do_GET  # noqa: N815
 
             def log_message(self, *args):
                 pass
 
         path = tmp_path / "server.pem"
-        made = certificate(path, *names)
+        made = certificate(path, *names, days=days)
         server = HTTPServer(("127.0.0.1", 0), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(path)
@@ -514,6 +520,7 @@ def https(tmp_path):
         servers.append(server)
         return server.server_port, made
 
+    start.requests = []
     yield start
     for server in servers:
         server.shutdown()
@@ -539,21 +546,58 @@ LOOPBACK = x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
 
 
 class TestTheRealProbe:
+    @pytest.mark.parametrize("name", [LOOPBACK, x509.DNSName("synology")])
     def test_its_own_certificate_can_be_approved_and_then_verifies(
-        self, https, real_requests, tmp_path
+        self, https, real_requests, name
     ):
-        port, made = https(LOOPBACK)
+        port, made = https(name)
         found = probe("127.0.0.1", port, True)
-        assert (found.status, found.problem) == ("untrusted", "")
+        assert found.status == "untrusted"
         assert found.fingerprint.replace(":", "") == made.fingerprint(hashes.SHA256()).hex().upper()
-        kept = tmp_path / "kept.pem"
-        kept.write_text(found.pem)
-        assert probe("127.0.0.1", port, str(kept)).status == "trusted"
+        assert "issued for" in found.about and "expired" not in found.about
+        assert probe("127.0.0.1", port, pin_for(found.fingerprint)).status == "trusted"
 
-    def test_one_for_another_name_cannot_and_says_which(self, https, real_requests):
-        port, _ = https(x509.DNSName("nas.home"))
-        found = probe("127.0.0.1", port, True)
-        assert found.status == "untrusted" and "nas.home" in found.problem
+    def test_an_expired_one_can_too_and_says_so(self, https, real_requests):
+        port, _ = https(x509.DNSName("synology"), days=-1)
+        assert "It expired on" in probe("127.0.0.1", port, True).about
+
+    def test_nothing_is_sent_to_a_nas_with_another_certificate(self, https, real_requests):
+        # The name in it, and that nothing else vouches for it, are the same: only the
+        # certificate differs, as with someone in between.
+        port, _ = https(LOOPBACK)
+        url = f"https://127.0.0.1:{port}/webapi/entry.cgi"
+        for send in (nas_tls.get, nas_tls.post):
+            with pytest.raises(requests.exceptions.SSLError):
+                send(url, data={"passwd": "x"}, verify=pin_for("ab" * 32), timeout=5)
+        assert https.requests == []
+
+    @pytest.mark.parametrize("pin", ["", "nonsense", "ab" * 31])
+    def test_a_fingerprint_that_is_none_never_connects(self, https, real_requests, pin):
+        port, _ = https(LOOPBACK)
+        with pytest.raises(requests.exceptions.SSLError):
+            nas_tls.get(f"https://127.0.0.1:{port}/", verify=pin_for(pin), timeout=5)
+        assert https.requests == []
+
+    def test_a_pinned_session_has_no_plain_http(self):
+        with pytest.raises(requests.exceptions.InvalidSchema):
+            nas_tls.get("http://127.0.0.1:1/", verify=pin_for("ab" * 32))
+
+    def test_a_pin_given_to_requests_itself_fails(self, https, real_requests):
+        port, made = https(LOOPBACK)
+        pin = pin_for(made.fingerprint(hashes.SHA256()).hex())
+        with pytest.raises(OSError):
+            requests.get(f"https://127.0.0.1:{port}/", verify=pin, timeout=5)
+
+    def test_sign_in_calls_and_uploads_work_with_an_approved_certificate(
+        self, https, real_requests
+    ):
+        port, made = https(x509.DNSName("synology"))
+        url, pin = f"https://127.0.0.1:{port}", pin_for(made.fingerprint(hashes.SHA256()).hex())
+        SynologyAuth(url, verify_ssl=pin, manual_mode=True).login("AI", "x")
+        SynologyAPIClient(url, "SID", pin).request("SYNO.Core.System", "info")
+        with nas_tls.session(pin) as upload:
+            upload.post(url, files={"file": ("a", b"b")}, verify=pin, timeout=5)
+        assert {"GET", "POST"} >= set(https.requests) and len(https.requests) >= 3
 
     def test_something_else_and_nothing_at_all(self, https, real_requests):
         port, _ = https(LOOPBACK, reply=b"hello")
@@ -566,9 +610,7 @@ class TestTheRealProbe:
         class Reply:
             status_code = 302
 
-        monkeypatch.setattr(
-            devices_module.requests, "get", lambda url, **kw: seen.update(kw, url=url) or Reply()
-        )
+        monkeypatch.setattr(requests, "get", lambda url, **kw: seen.update(kw, url=url) or Reply())
         assert probe("a.test", 5001, True).status == "not_a_nas"
         assert seen["allow_redirects"] is False and seen["verify"] is True
         assert "_sid" not in seen["params"] and seen["url"].startswith("https://")
