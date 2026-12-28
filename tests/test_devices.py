@@ -1,15 +1,17 @@
-"""The NAS units the owner manages on the settings page: which one is in use, adding,
-changing and removing one, and approving its certificate.
+"""The NAS units the owner manages on the settings page, all of them in use at once:
+adding, changing and removing one, and approving its certificate.
 
-The rules: every action needs a passkey for exactly that action; choosing another NAS
-ends what was open on the first; a new NAS gives no client a folder or a file change;
+The rules: every action needs a passkey for exactly that action; a NAS that is removed
+or moved ends what was open on it; a new NAS gives no client a folder or a file change;
 and an address is never used unless its certificate verifies."""
 
 import datetime
 import ipaddress
 import json
+import re
 import ssl
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx2
@@ -23,8 +25,10 @@ from urllib3.connectionpool import HTTPConnectionPool
 
 import config as config_module
 from auth.synology_auth import SynologyAuth
+from broker.errors import AuthorizationDenied
 from broker.policy import DEFAULT_TOOLS, DELETE_TOOLS, WRITE_TOOLS, PolicyError, parse_policy
 from broker.policy_store import PolicyStore
+from mcp_server import _running_tool
 from private_auth.app import create_private_app
 from private_auth.devices import DeviceService, Probe, probe
 from private_auth.login import LoginService
@@ -44,7 +48,7 @@ CLIENTS = {
     "alice": {"nas": ["nas1"], "folders": {"nas1": ["/docs"]}, "tools": ALICE_TOOLS},
     "bob": {"nas": ["nas1"], "folders": {"nas1": ["/photos"]}},
 }
-NEW = {"action": "add", "host": "attic.test", "port": 5001, "username": "AI2", "name": "Attic"}
+NEW = {"action": "add", "host": "attic.test", "port": 5001, "name": "Attic"}
 
 
 class World:
@@ -122,21 +126,29 @@ def world(monkeypatch, tmp_path):
 
 
 class TestAdding:
-    def test_a_new_nas_is_listed_and_nothing_else_changes(self, world):
-        policy = world.policy()
+    def test_a_new_nas_is_in_use_at_once_beside_the_others(self, world):
+        before = world.runtime.policy.clients
+        world.broker.sign_in("alice", "nas1")
         changes = world.do(**NEW)
-        assert changes == ["Add Attic at attic.test, port 5001, account AI2"]
+        assert changes == [
+            "Add Attic at attic.test, port 5001",
+            "Every client may use it, with no folders until you add some",
+        ]
         assert world.probed == [("attic.test", 5001, True)]
         assert world.on_disk()["nas2"] == {
             "host": "attic.test",
             "port": 5001,
-            "username": "AI2",
             "name": "Attic",
         }
         assert world.on_disk()["nas1"]["note"] == "kept"
-        assert world.policy() == policy
+        for name, client in world.runtime.policy.clients.items():
+            # What only reads, whatever it has on the other, and no folder.
+            assert client.nas == {"nas1", "nas2"} and not client.folders.get("nas2")
+            assert client.tools_on("nas2") == DEFAULT_TOOLS
+            assert client.tools_on("nas1") == before[name].tools
+            assert client.folders["nas1"] == before[name].folders["nas1"]
+        assert world.broker.sessions.get("alice", "nas1") is not None
         assert [d["label"] for d in world.service.view()["devices"]] == ["DS923+", "Attic"]
-        assert world.service.view()["connected_to"] == "nas1"
         # And it is there after a restart.
         assert config_module.SynologyConfig().nas_configs["nas2"]["base_url"] == (
             "https://attic.test:5001"
@@ -157,7 +169,6 @@ class TestAdding:
             {"name": "<b>"},
             {"name": "ds923+"},
             {"name": "nas1"},
-            {"username": "a\nb"},
             {"host": "NAS1.example.test"},
         ],
     )
@@ -165,6 +176,19 @@ class TestAdding:
         with pytest.raises(SettingsError):
             world.service.prepare({**NEW, **change})
         assert world.probed == []
+
+    def test_one_without_a_name_is_called_synology_until_it_has_one(self, world):
+        world.do(**{**NEW, "name": ""})
+        assert world.on_disk()["nas2"]["name"] == "Synology"
+        assert world.runtime.nas_label("nas2") == "Synology"
+        # The page shows an empty field, and its model does not become its name.
+        assert world.service.view()["devices"][1]["name"] == ""
+        world.config.nas_configs["nas2"]["model"] = "DS220+"
+        assert world.runtime.nas_label("nas2") == "Synology"
+        # A second one may be as well; the address tells them apart.
+        world.do(**{**NEW, "name": " ", "host": "cellar.test"})
+        labels = world.runtime.nas_labels()
+        assert labels["nas3"] == "Synology (cellar.test)" and len(set(labels.values())) == 3
 
     @pytest.mark.parametrize("status", ["unreachable", "not_a_nas"])
     def test_an_address_that_is_no_nas_is_refused(self, world, status):
@@ -188,77 +212,143 @@ class TestAdding:
         document = world.policy()
         document["clients"]["alice"]["folders"]["nas2"] = ["/old"]
         world.policy_file.write_text(json.dumps(document))
+        world.policy_file.write_text(json.dumps(document))
+        assert world.service._free_id() == "nas3"
+
+    def test_a_policy_that_cannot_be_saved_leaves_a_device_no_client_can_use(
+        self, world, monkeypatch
+    ):
+        prepared = world.service.prepare(NEW)
+
+        def fail(*_, **__):
+            raise OSError
+
+        monkeypatch.setattr(world.store, "save", fail)
+        with pytest.raises(SettingsError, match="could not be written"):
+            world.service.commit(prepared.digest)
+        assert all(client.nas == {"nas1"} for client in world.runtime.policy.clients.values())
+
+
+class TestSeveralInUse:
+    """Two devices at once: what a client has on one says nothing about the other."""
+
+    @pytest.fixture
+    def both(self, world):
         world.do(**NEW)
-        assert "nas3" in world.on_disk() and "nas2" not in world.on_disk()
-
-
-class TestConnecting:
-    def test_every_client_starts_with_nothing_but_reading_and_the_old_sessions_end(self, world):
-        world.do(**NEW)
-        world.broker.sign_in("alice", "nas1")
-        waiting = world.broker.sessions.begin_pending("bob", "nas1")
-        old = world.runtime.executor_for("alice")
-
-        changes = world.do(action="connect", nas="nas2")
-
-        assert changes == [
-            "Connect to Attic",
-            "Sessions on DS923+ end; each client's folders and access there are kept",
-            "Every client starts on Attic with no folders and no write access",
-        ]
-        for client in world.runtime.policy.clients.values():
-            assert client.nas == {"nas2"} and not client.folders
-            assert client.tools == DEFAULT_TOOLS
-        assert world.broker.logged_out.wait(5)
-        assert world.broker.logouts == [("https://nas1.example.test:5001", "SID-1")]
-        assert world.broker.sessions.find_pending(waiting.request_id) is None
-        # The old one is refused: by name, by id, and to a call that was already running.
-        now = world.runtime.executor_for("alice")
-        for name in ("DS923+", "nas1"):
-            with pytest.raises(Exception, match="not found"):
-                now._get_base_url({"nas_name": name})
-        assert old.session_bridge.current("https://nas1.example.test:5001") is None
-        assert world.broker.sessions.pending("alice", "nas1") is None
-
-    def test_going_back_brings_the_folders_and_access_back(self, world):
-        before = world.runtime.policy.clients
-        world.do(**NEW)
-        world.do(action="connect", nas="nas2")
-        assert world.do(action="connect", nas="nas1")[0] == "Connect to DS923+"
-        for name, client in world.runtime.policy.clients.items():
-            assert (client.nas, client.tools, client.folders) == (
-                before[name].nas,
-                before[name].tools,
-                before[name].folders,
-            )
-
-    def test_connecting_to_the_one_in_use_changes_nothing(self, world):
-        assert world.service.prepare({"action": "connect", "nas": "nas1"}).digest == ""
-
-    def test_access_and_folders_are_set_for_the_nas_in_use_only(self, world):
-        world.do(**NEW)
-        world.do(action="connect", nas="nas2")
-        prepared = world.settings.prepare(
-            {"clients": {"bob": {"write": True, "folders": {"nas2": ["/new"]}}}}
-        )
-        assert "bob on Attic: write access ON" in prepared.changes
-        world.settings.commit(prepared.digest)
-        assert world.runtime.policy.clients["bob"].tools >= WRITE_TOOLS
-        # Taking alice's away there must not take it, or restricted mode's, from nas1.
-        world.settings.commit(world.settings.prepare({"clients": {"bob": {"write": False}}}).digest)
-        world.do(action="connect", nas="nas1")
-        clients = world.runtime.policy.clients
-        assert not clients["bob"].tools & WRITE_TOOLS and clients["alice"].tools >= WRITE_TOOLS
-        assert clients["bob"].folders == {"nas1": ("/photos",)}
-        assert world.policy()["restricted_mode"] is False
-
-    def test_a_settings_page_from_before_the_change_is_refused(self, world):
-        world.do(**NEW)
-        world.do(action="connect", nas="nas2")
-        with pytest.raises(SettingsError, match="Reload"):
+        world.settings.commit(
             world.settings.prepare(
-                {"clients": {"bob": {"write": True, "folders": {"nas1": ["/photos"]}}}}
+                {
+                    "clients": {
+                        "alice": {
+                            "folders": {"nas2": [{"path": "/new", "write": False, "delete": False}]}
+                        },
+                        "bob": {
+                            "folders": {"nas2": [{"path": "/new", "write": True, "delete": False}]}
+                        },
+                    }
+                }
+            ).digest
+        )
+        return world
+
+    def test_access_and_folders_are_kept_apart(self, both):
+        clients = both.runtime.policy.clients
+        assert clients["bob"].tools_on("nas2") >= WRITE_TOOLS
+        assert not clients["bob"].tools_on("nas1") & WRITE_TOOLS
+        assert clients["alice"].tools_on("nas1") >= WRITE_TOOLS | DELETE_TOOLS
+        assert clients["alice"].tools_on("nas2") == DEFAULT_TOOLS
+        assert clients["bob"].folders == {"nas1": ("/photos",), "nas2": ("/new",)}
+        assert both.policy()["restricted_mode"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_tool_given_on_one_device_is_refused_on_the_other(self, both, monkeypatch):
+        both.broker.sign_in("alice", "nas1", session_id="S1")
+        both.broker.sign_in("alice", "nas2", session_id="S2")
+        monkeypatch.setattr("mcp_server.config.restricted_mode", False)
+        executor = both.runtime.executor_for("alice")
+        ran = []
+
+        async def handler(arguments):
+            ran.append(executor._get_base_url(arguments))
+            return []
+
+        for tool in ("create_file", "synology_container_start"):
+            executor._tool_registry[tool] = handler
+            arguments = {
+                "create_file": {"path": "/new/a", "content": ""},
+                "synology_container_start": {"name": "x"},
+            }[tool]
+            refused = await both.runtime.call_tool(
+                "alice", tool, {**arguments, "nas_name": "Attic"}
             )
+            assert refused.is_error and "not permitted" in refused.content[0].text, tool
+            allowed = await both.runtime.call_tool(
+                "alice", tool, {**arguments, "nas_name": "DS923+"}
+            )
+            assert not allowed.is_error, allowed.content[0].text
+        assert ran == ["https://nas1.example.test:5001"] * 2
+
+    def test_a_call_whose_tool_is_not_known_gets_no_address(self, both):
+        both.broker.sign_in("alice", "nas1", session_id="S1")
+        executor = both.runtime.executor_for("alice")
+        executor._refresh_sessions()
+        named = {"nas_name": "nas1"}
+        assert executor._find_base_url(named) == "https://nas1.example.test:5001"
+        with pytest.raises(AuthorizationDenied, match="not permitted"):
+            executor._get_base_url(named)
+        # A bare thread does not inherit the running tool: it is refused, not let through.
+        running = _running_tool.set("list_directory")
+        try:
+            assert executor._get_base_url(named) == "https://nas1.example.test:5001"
+            with ThreadPoolExecutor(1) as pool:
+                with pytest.raises(AuthorizationDenied, match="not permitted"):
+                    pool.submit(executor._get_base_url, named).result(5)
+        finally:
+            _running_tool.reset(running)
+
+    @pytest.mark.asyncio
+    async def test_with_both_signed_in_a_call_must_say_which(self, both):
+        both.broker.sign_in("alice", "nas1", session_id="S1")
+        both.broker.sign_in("alice", "nas2", session_id="S2")
+        executor = both.runtime.executor_for("alice")
+        executor._refresh_sessions()
+        with pytest.raises(Exception, match=r"Say which with nas_name.*DS923\+.*Attic"):
+            executor._get_base_url({})
+
+    @pytest.mark.asyncio
+    async def test_an_ai_client_is_told_the_account_it_uses_on_each(self, both):
+        assert both.config.save_account("nas2", "alice", "AI-Attic") is True
+        text = (await both.runtime.executor_for("alice")._handle_list_nas({}))[0].text
+        listed = {entry["nas_name"]: entry["username"] for entry in json.loads(text)}
+        assert listed == {"DS923+": "reader", "Attic": "AI-Attic"}
+
+
+class TestAccounts:
+    def test_a_clients_account_is_kept_with_the_device_and_is_there_after_a_restart(self, world):
+        assert world.runtime.account_for("alice", "nas1") == "reader"
+        assert world.config.save_account("nas1", "alice", " AI ") is True
+        assert world.on_disk()["nas1"]["accounts"] == {"alice": "AI"}
+        assert world.on_disk()["nas1"]["note"] == "kept"
+        assert world.runtime.account_for("alice", "nas1") == "AI"
+        assert world.runtime.account_for("bob", "nas1") == "reader"
+        assert config_module.SynologyConfig().nas_configs["nas1"]["accounts"] == {"alice": "AI"}
+        # Changing the device keeps it.
+        world.do(action="edit", nas="nas1", host="10.0.0.9", port=5001, name="DS923+")
+        assert world.runtime.account_for("alice", "nas1") == "AI"
+
+    def test_one_that_cannot_be_saved_is_remembered_until_the_broker_stops(
+        self, world, monkeypatch
+    ):
+        monkeypatch.setattr(world.config, "_atomic_write_settings", lambda data: False)
+        assert world.config.save_account("nas1", "alice", "AI") is False
+        assert world.runtime.account_for("alice", "nas1") == "AI"
+        assert "accounts" not in world.on_disk()["nas1"]
+
+    def test_what_is_no_account_in_the_file_is_passed_over(self, world):
+        document = json.loads(world.settings_file.read_text())
+        document["synology"]["nas1"]["accounts"] = {"alice": 5, "bob": "AI", "x": "a\nb"}
+        world.settings_file.write_text(json.dumps(document))
+        assert config_module.SynologyConfig().nas_configs["nas1"]["accounts"] == {"bob": "AI"}
 
 
 class TestChanging:
@@ -267,8 +357,7 @@ class TestChanging:
         "nas": "nas1",
         "host": "nas1.example.test",
         "port": 5001,
-        "username": "reader",
-        "name": "",
+        "name": "DS923+",
     }
 
     def test_a_new_name_ends_nothing_and_needs_no_connection(self, world):
@@ -276,14 +365,19 @@ class TestChanging:
         assert world.do(**{**self.EDIT, "name": "Office"}) == ["DS923+: called Office"]
         assert world.probed == [] and world.runtime.nas_label("nas1") == "Office"
         assert world.broker.sessions.get("alice", "nas1") is not None
-        assert world.do(**self.EDIT) == ["Office: called by its model"]
-        assert "name" not in world.on_disk()["nas1"]
+        assert world.do(**self.EDIT) == ["Office: called DS923+"]
+        assert world.service.prepare(self.EDIT).digest == ""
+        assert world.do(**{**self.EDIT, "name": ""}) == ["DS923+: called Synology"]
+        assert world.runtime.nas_label("nas1") == "Synology"
+
+    def test_one_listed_before_names_were_asked_for_keeps_being_called_by_its_model(self, world):
+        assert world.service.view()["devices"][0]["name"] == "DS923+"
         assert world.service.prepare(self.EDIT).digest == ""
 
-    @pytest.mark.parametrize("change", [{"host": "10.0.0.9"}, {"username": "other"}])
-    def test_another_address_or_account_ends_its_sessions_at_the_old_one(self, world, change):
+    def test_another_address_ends_its_sessions_at_the_old_one(self, world):
         world.broker.sign_in("alice", "nas1")
-        assert "Sessions on DS923+ end" in world.do(**{**self.EDIT, **change})
+        assert "Sessions on DS923+ end" in world.do(**{**self.EDIT, "host": "10.0.0.9"})
+        assert world.runtime.nas_label("nas1") == "DS923+"  # its name outlives its model
         assert world.broker.sessions.get("alice", "nas1") is None
         assert world.broker.logged_out.wait(5)
         assert world.broker.logouts == [("https://nas1.example.test:5001", "SID-1")]
@@ -293,7 +387,7 @@ class TestChanging:
         assert world.probed == [("10.0.0.9", 5001, True)]
         assert "model" not in world.on_disk()["nas1"]
         executor = world.runtime.executor_for("alice")
-        assert executor._get_base_url({"nas_name": "nas1"}) == "https://10.0.0.9:5001"
+        assert executor._find_base_url({"nas_name": "nas1"}) == "https://10.0.0.9:5001"
 
     def test_a_logout_at_the_old_address_uses_the_certificate_it_had(self, world):
         world.answer = Probe("untrusted", PRINT)
@@ -318,26 +412,49 @@ class TestChanging:
 
 
 class TestRemoving:
-    def test_the_one_in_use_stays(self, world):
-        with pytest.raises(SettingsError, match="in use"):
+    def test_the_only_one_stays(self, world):
+        with pytest.raises(SettingsError, match="only device"):
             world.service.prepare({"action": "remove", "nas": "nas1"})
 
-    def test_one_not_in_use_goes_from_both_files(self, world):
+    def test_it_goes_from_both_files_and_its_sessions_end(self, world):
+        world.answer = Probe("untrusted", PRINT)
         world.do(**NEW)
-        world.do(action="connect", nas="nas2")
-        world.do(action="connect", nas="nas1")
-        world.do(action="remove", nas="nas2")
+        own = world.config.nas_configs["nas2"]["verify_ssl"]
+        world.broker.sign_in("alice", "nas1", session_id="STAYS")
+        world.broker.sign_in("alice", "nas2", session_id="GOES")
+        waiting = world.broker.sessions.begin_pending("bob", "nas2")
+        old = world.runtime.executor_for("alice")
+        assert world.do(action="remove", nas="nas2") == [
+            "Remove Attic, with each client's folders and access there",
+            "Sessions on Attic end",
+        ]
         assert list(world.on_disk()) == ["nas1"]
         assert "nas2" not in json.dumps(world.policy())
-        assert world.runtime.policy.active_nas == "nas1"
+        assert world.broker.logged_out.wait(5)
+        assert world.broker.logouts == [("https://attic.test:5001", "GOES")]
+        assert world.runtime._verify_for("https://attic.test:5001") == own
+        assert world.broker.sessions.find_pending(waiting.request_id) is None
+        assert world.broker.sessions.get("alice", "nas1") is not None
+        # Refused by name and by id, and to a call that was already running.
+        for name in ("Attic", "nas2"):
+            with pytest.raises(Exception, match="not found"):
+                world.runtime.executor_for("alice")._get_base_url({"nas_name": name})
+        assert old.session_bridge.current("https://attic.test:5001") is None
 
-    def test_one_chosen_after_the_question_was_asked_stays(self, world):
+    def test_the_first_one_can_go_once_there_is_another(self, world):
         world.do(**NEW)
-        removal = world.service.prepare({"action": "remove", "nas": "nas2"})
-        world.do(action="connect", nas="nas2")
-        with pytest.raises(SettingsError, match="in use now"):
-            world.service.commit(removal.digest)
-        assert "nas2" in world.on_disk()
+        world.do(action="remove", nas="nas1")
+        assert list(world.on_disk()) == ["nas2"]
+        assert all(client.nas == {"nas2"} for client in world.runtime.policy.clients.values())
+
+    def test_two_windows_cannot_remove_the_last_one(self, world):
+        world.do(**NEW)
+        first = world.service.prepare({"action": "remove", "nas": "nas1"})
+        second = world.service.prepare({"action": "remove", "nas": "nas2"})
+        world.service.commit(first.digest)
+        with pytest.raises(SettingsError, match="Reload"):
+            world.service.commit(second.digest)
+        assert list(world.on_disk()) == ["nas2"]
 
 
 class TestTheTwoSteps:
@@ -346,12 +463,15 @@ class TestTheTwoSteps:
         world.service.commit(prepared.digest)
         with pytest.raises(SettingsError, match="expired"):
             world.service.commit(prepared.digest)
-        late = world.service.prepare({"action": "connect", "nas": "nas2"})
+        late = world.service.prepare({"action": "remove", "nas": "nas2"})
         world.broker.clock.advance(121)
         with pytest.raises(SettingsError, match="expired"):
             world.service.commit(late.digest)
 
-    @pytest.mark.parametrize("request_", [None, [], {}, {"action": "x"}, {"action": ["add"]}])
+    @pytest.mark.parametrize(
+        "request_",
+        [None, [], {}, {"action": "x"}, {"action": ["add"]}, {"action": "connect", "nas": "nas1"}],
+    )
     def test_anything_else_is_refused(self, world, request_):
         with pytest.raises(SettingsError):
             world.service.prepare(request_)
@@ -396,8 +516,14 @@ class TestOverHttp:
             await sign_in(http)
             token = await csrf(http)
             page = (await http.get("/settings")).text
-            assert '<option value="nas1" selected>DS923+</option>' in page
-            assert "Add a device" in page and 'data-action="remove"' not in page
+            devices = page.split("Add a device")[0]
+            assert re.findall(r'data-kind="(\w+)" type="\w+" value="([^"]*)"', devices) == [
+                ("name", "DS923+"),
+                ("host", "nas1.example.test"),
+                ("port", "5001"),
+            ]
+            assert 'placeholder="Synology"' in devices and "NAS account" not in page
+            assert "Connect to" not in page and 'data-action="remove"' not in page
             unsigned = await http.post(
                 "/api/devices/begin", headers=JSON_HEADERS, json={"csrf": "no", "change": NEW}
             )
@@ -424,7 +550,10 @@ class TestOverHttp:
             done = await commit("/api/devices/commit", begun["state"], PROOF)
             assert done.json()["ok"] is True and "nas2" in world.on_disk()
             page = (await http.get("/settings")).text
-            assert ">Attic</option>" in page and page.count('data-action="remove"') == 1
+            assert "<summary>Attic</summary>" in page and page.count('data-action="remove"') == 2
+            assert "Folder on Attic" in page
+            home = (await http.get("/")).text
+            assert re.findall(r'role="tab" [^>]*>([^<]+)<', home) == ["DS923+", "Attic"]
 
 
 class TestPolicyFile:
@@ -435,26 +564,33 @@ class TestPolicyFile:
         document.update(changes)
         return parse_policy(document, known_nas=["nas1", "nas2"], known_tools=world.tools)
 
-    def test_without_a_choice_everything_is_as_before(self, world):
-        policy = self.parse(world, clients={"alice": {"nas": ["nas1", "nas2"]}})
-        assert policy.active_nas is None and policy.clients["alice"].nas == {"nas1", "nas2"}
+    def test_a_choice_left_by_an_earlier_version_no_longer_limits_anything(self, world):
+        clients = {
+            "alice": {
+                "nas": ["nas1", "nas2"],
+                "tools_by_nas": {"nas2": ["list_shares"]},
+            }
+        }
+        policy = self.parse(world, active_nas="nas2", clients=clients)
+        alice, bob = policy.clients["alice"], policy.clients["bob"]
+        assert alice.nas == {"nas1", "nas2"} and bob.nas == {"nas1"}
+        assert alice.tools_on("nas2") == {"list_shares"}
+        assert alice.tools_on("nas1") == set(ALICE_TOOLS)
 
-    def test_a_client_without_the_chosen_nas_gets_none(self, world):
-        policy = self.parse(world, active_nas="nas2", clients={"alice": {"nas": ["nas1", "nas2"]}})
-        assert policy.clients["alice"].nas == {"nas2"} and policy.clients["bob"].nas == frozenset()
+    def test_it_is_gone_from_the_file_after_the_next_save(self, world):
+        document = world.policy()
+        document["active_nas"] = "nas1"
+        world.policy_file.write_text(json.dumps(document))
+        world.settings.commit(world.settings.prepare({"session": {"idle_minutes": 5}}).digest)
+        assert "active_nas" not in world.policy()
 
     @pytest.mark.parametrize(
         "changes",
         [
-            {"active_nas": "nas9"},
             {"active_nas": 1},
-            {"clients": {"alice": {"tools_by_nas": {"nas1": []}}}},
-            {"active_nas": "nas1", "clients": {"alice": {"tools_by_nas": {"nas2": []}}}},
-            {"active_nas": "nas1", "clients": {"alice": {"tools_by_nas": {"nas1": ["nope"]}}}},
-            {
-                "active_nas": "nas1",
-                "clients": {"alice": {"tools_by_nas": {"nas1": ["synology_login"]}}},
-            },
+            {"clients": {"alice": {"tools_by_nas": {"nas2": []}}}},
+            {"clients": {"alice": {"tools_by_nas": {"nas1": ["nope"]}}}},
+            {"clients": {"alice": {"tools_by_nas": {"nas1": ["synology_login"]}}}},
         ],
     )
     def test_mistakes_are_refused(self, world, changes):

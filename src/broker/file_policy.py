@@ -8,6 +8,10 @@
 # root must not lead outside it, and where that cannot be established the path
 # is refused rather than assumed safe.
 #
+# Each root also says what may be done there: read only, write (create, rename, move),
+# and delete. The closest root decides, so a read-only folder may sit inside one that
+# can be written to, and it stays read-only whichever way it is reached.
+#
 # This governs the NAS's own contents. It cannot limit what another, separately
 # authorised tool on the same computer can read, and it is not a substitute for
 # keeping the broker's own files out of reach (plans/shipped/2026-10-06-manual-
@@ -18,11 +22,21 @@ import re
 import threading
 import time
 import unicodedata
-from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Mapping, Optional, Sequence, Tuple
 
 from broker.errors import AuthorizationDenied
 
 _DENIED = "AUTHORIZATION_DENIED: that location is outside the folders this client may use."
+
+# What a client may do in a root besides reading it.
+READ = "read"
+WRITE = "write"
+DELETE = "delete"
+FULL_ACCESS: FrozenSet[str] = frozenset({WRITE, DELETE})
+_NO_ACCESS = {
+    WRITE: "AUTHORIZATION_DENIED: this client may not change anything in that folder.",
+    DELETE: "AUTHORIZATION_DENIED: this client may not delete anything in that folder.",
+}
 
 # A NUL or other control character, or a backslash, can be read differently by
 # DSM than by this check; such a path cannot be judged safely, so it is refused.
@@ -74,6 +88,9 @@ class FolderPolicy:
     locations that are refused even inside a root (for example a folder that
     holds the broker's own state). A root of `/` is refused: it would allow
     everything, and a policy that wants that should say so with real shares.
+
+    `access` says, per alias and root, which of `WRITE` and `DELETE` is allowed there. A
+    root it does not mention has both: what limits the client then is its list of tools.
     """
 
     def __init__(
@@ -81,6 +98,7 @@ class FolderPolicy:
         roots: Mapping[str, Sequence[str]],
         deny: Sequence[str] = (),
         *,
+        access: Optional[Mapping[str, Mapping[str, Iterable[str]]]] = None,
         clock: Callable[[], float] = time.monotonic,
         real_root_ttl: float = 300.0,
     ):
@@ -95,6 +113,12 @@ class FolderPolicy:
                     )
                 canonical_roots.append(root)
             self._roots[alias] = tuple(sorted(set(canonical_roots)))
+        self._access: Dict[Tuple[str, str], FrozenSet[str]] = {}
+        for alias, by_root in (access or {}).items():
+            for value, allowed in by_root.items():
+                key = (alias, canonicalize(value))
+                # One folder written two ways gets only what both allow.
+                self._access[key] = self._access.get(key, FULL_ACCESS) & frozenset(allowed)
         # As written (to ask DSM about them) and folded (to compare lexically).
         self._deny_paths = tuple(canonicalize(value) for value in deny)
         self._deny = tuple(value.casefold() for value in self._deny_paths)
@@ -127,17 +151,65 @@ class FolderPolicy:
         matches = [root for root in self.roots(alias) if _within(canonical, root)]
         return max(matches, key=len) if matches else None
 
-    def check(self, alias: str, path: str) -> str:
+    def has(self, alias: str, root: str, need: str) -> bool:
+        """Whether `need` (`READ`, `WRITE` or `DELETE`) is allowed in `root`, one of
+        `roots(alias)`."""
+        return need == READ or need in self._access.get((alias, root), FULL_ACCESS)
+
+    def check(self, alias: str, path: str, need: str = READ, *, whole: bool = False) -> str:
         """The canonical form of `path`, or `AuthorizationDenied` if it is not
-        inside an allowed root."""
+        inside an allowed root, or if `need` is not allowed there. `whole` is for what
+        reaches everything under `path` too (deleting, renaming or moving a folder): no
+        folder inside it may have less."""
         canonical = canonicalize(path)
-        if self.is_denied(canonical) or self.root_for(alias, canonical) is None:
+        root = self.root_for(alias, canonical)
+        if self.is_denied(canonical) or root is None:
             raise AuthorizationDenied(_DENIED)
+        inside = [r for r in self.roots(alias) if whole and _within(r, canonical)]
+        if not all(self.has(alias, r, need) for r in (root, *inside)):
+            raise AuthorizationDenied(_NO_ACCESS[need])
         return canonical
 
-    def allows(self, alias: str, path: str) -> bool:
+    def check_real_access(
+        self,
+        alias: str,
+        real: str,
+        need: str,
+        whole: bool,
+        resolve: Callable[[str], Optional[str]],
+        lookup: Optional[Callable[[str], Tuple[bool, Optional[str]]]],
+    ) -> None:
+        """Refuse if `need` is not allowed where DSM says a path really is (`real`):
+        a link in a folder that can be written to, or a second share over the same
+        place, is not a way to change one that is read-only. The closest root decides,
+        compared by real locations. A read-only root that exists but cannot be located
+        refuses everything."""
+        if not self.guard(alias).limits(need):
+            return
+        real = real.casefold()
+        closest, allowed = -1, True
+        for root in self.roots(alias):
+            has = self.has(alias, root, need)
+            location = self.real_root(alias, root, resolve)
+            if not location:
+                if has or (lookup is not None and not lookup(root)[0]):
+                    continue  # it only grants, or it does not exist
+                raise AuthorizationDenied(_NO_ACCESS[need])
+            location = canonicalize(location).casefold()
+            if _within(real, location):
+                if len(location) > closest:
+                    closest, allowed = len(location), has
+                elif len(location) == closest:
+                    allowed = allowed and has
+            elif whole and not has and _within(location, real):
+                allowed = False
+                break
+        if not allowed:
+            raise AuthorizationDenied(_NO_ACCESS[need])
+
+    def allows(self, alias: str, path: str, need: str = READ) -> bool:
         try:
-            self.check(alias, path)
+            self.check(alias, path, need)
         except AuthorizationDenied:
             return False
         return True
@@ -262,11 +334,16 @@ class FolderGuard:
         self._policy = policy
         self.alias = alias
 
-    def check(self, path: str) -> str:
-        return self._policy.check(self.alias, path)
+    def check(self, path: str, need: str = READ, *, whole: bool = False) -> str:
+        return self._policy.check(self.alias, path, need, whole=whole)
 
-    def allows(self, path: str) -> bool:
-        return self._policy.allows(self.alias, path)
+    def allows(self, path: str, need: str = READ) -> bool:
+        return self._policy.allows(self.alias, path, need)
+
+    def limits(self, need: str) -> bool:
+        """Whether some folder of the client does not allow `need`."""
+        policy = self._policy
+        return not all(policy.has(self.alias, r, need) for r in policy.roots(self.alias))
 
     def share_visible(self, share_path: str) -> bool:
         return self._policy.share_visible(self.alias, share_path)
@@ -290,6 +367,8 @@ class FolderGuard:
         resolve_root_real: Callable[[str], Optional[str]],
         lookup: Optional[Callable[[str], Tuple[bool, Optional[str]]]] = None,
         denied: Optional[Tuple[str, ...]] = None,
+        need: str = READ,
+        whole: bool = False,
     ) -> None:
         """Refuse unless DSM's resolved `real_path` for `canonical` is inside
         the real location of the allowed root that contains it, and is not inside
@@ -302,6 +381,7 @@ class FolderGuard:
         `FolderPolicy.real_denied_locations`); without it, any denial refuses.
         `denied` is that placement already worked out by `denied_locations`; given
         (even empty, which means nothing is denied), nothing is looked up.
+        `need` and `whole` are as for `FolderPolicy.check`, judged on the real location.
         """
         root = self._policy.root_for(self.alias, canonical)
         if root is None:
@@ -318,3 +398,4 @@ class FolderGuard:
         for location in denied:
             if _within(folded, location.casefold()):
                 raise AuthorizationDenied(_DENIED)
+        self._policy.check_real_access(self.alias, real, need, whole, resolve_root_real, lookup)

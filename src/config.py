@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 
-from nas_names import clean_name
+from nas_names import clean_account, clean_name
 from utils.nas_tls import pin_for
 
 # Setup logger
@@ -531,11 +531,32 @@ class SynologyConfig:
                 return False
             return self._atomic_write_settings(data)
 
+    def save_account(self, nas_name: str, client: str, account: str) -> bool:
+        """Remember the NAS account a client signed in with, to offer it at its next
+        sign-in. Never a credential. Returns whether it is in settings.json too; if not,
+        it is remembered until this process ends."""
+        account = clean_account(account)
+        if not account:
+            raise ValueError("not the name of a NAS account")
+        with self._settings_lock:
+            entry = self.nas_configs.get(nas_name)
+            if entry is None:
+                return False
+            entry["accounts"] = {**(entry.get("accounts") or {}), client: account}
+            try:
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                saved = data["synology"][nas_name]
+                known = saved.get("accounts")
+                saved["accounts"] = {**(known if isinstance(known, dict) else {}), client: account}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return False
+            return self._atomic_write_settings(data)
+
     @staticmethod
     def _entry_extras(nas_info: Dict[str, Any]) -> Dict[str, Any]:
-        """The optional parts of a NAS's entry: what it is called, and the certificate
-        it is verified against if that is its own."""
-        extras = {
+        """The optional parts of a NAS's entry: what it is called, the accounts used on
+        it, and the certificate it is verified against if that is its own."""
+        extras: Dict[str, Any] = {
             key: clean_name(nas_info.get(key))
             for key in _IDENTITY_FIELDS
             if clean_name(nas_info.get(key))
@@ -545,6 +566,11 @@ class SynologyConfig:
             # Kept even if it is no fingerprint: every connection then fails, instead of
             # falling back to another check than the owner chose.
             extras["certificate_sha256"] = str(fingerprint)
+        # The NAS account each client signed in with last. Names only, never a credential.
+        accounts = nas_info.get("accounts")
+        if isinstance(accounts, dict):
+            known = {str(client): clean_account(name) for client, name in accounts.items()}
+            extras["accounts"] = {client: name for client, name in known.items() if name}
         ca_file = nas_info.get("ca_file")
         if isinstance(ca_file, str) and ca_file.strip():
             # A bare name is a file beside settings.json. One that is missing is not

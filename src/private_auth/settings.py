@@ -1,12 +1,12 @@
 # src/private_auth/settings.py - What the owner may change from the private page.
 #
-# Three things, and only these: how long sessions last (the owner's own sign-in to
-# the page, and the NAS sessions the broker holds), which folders each client may
-# reach, and whether each client may change files (and, separately, delete them).
-# Everything else in the policy (who the clients are, their token digests, when their grant ends, the denied folders, any tool outside the
-# file-changing set) is carried over exactly as the administrator wrote it. Which NAS
-# they use is chosen in the page's devices section (devices.py). Folders and file
-# changes are per NAS, and what is changed here is for the one in use.
+# Two things, and only these: how long sessions last (the owner's own sign-in to the
+# page, and the NAS sessions the broker holds), and which folders each client may reach
+# on each NAS, with whether it may change files there and, separately, delete them.
+# Everything else in the policy (who the clients are, their token digests, when their
+# grant ends, the denied folders, any tool outside the file-changing set) is carried over
+# exactly as the administrator wrote it. The NAS units themselves are the page's devices
+# section (devices.py).
 #
 # A change is worked out on the policy file's JSON, validated by `parse_policy`
 # before anything is written, and applied only after the owner has confirmed that
@@ -20,14 +20,19 @@ import json
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Tuple
+from typing import Any, Callable, Container, Dict, List, Mapping, Tuple
 
+from broker.file_policy import DELETE, WRITE
 from broker.policy import (
     DEFAULT_TOOLS,
     DELETE_TOOLS,
     WRITE_TOOLS,
+    ClientPolicy,
     PolicyError,
     SessionPolicy,
+    folder_access,
+    listed_tools,
+    tools_with_folders,
 )
 from broker.policy_store import PolicyStore
 from broker.runtime import BrokerRuntime
@@ -76,36 +81,69 @@ def _seconds_text(seconds: int) -> str:
     return f"{seconds} s"
 
 
-def effective_tools(entry: Mapping[str, Any], active_nas: Any) -> set:
-    """The tools a client's entry gives it on the NAS in use: the ones for that NAS if
-    it has any of its own (`tools_by_nas`), else `tools`, else the default."""
-    by_nas = entry.get("tools_by_nas") or {}
-    if active_nas is not None and active_nas in by_nas:
-        return set(by_nas[active_nas])
-    return set(entry["tools"]) if "tools" in entry else set(DEFAULT_TOOLS)
-
-
 def _tools_anywhere(entry: Mapping[str, Any]) -> set:
-    """Every tool a client's entry gives it on any NAS. Restricted mode is one setting
-    for all of them, so a grant on a NAS not in use now still counts."""
-    return effective_tools(entry, None).union(*(entry.get("tools_by_nas") or {}).values())
+    """Every tool a client's entry gives it on any of its NAS units. Restricted mode is
+    one setting for all of them."""
+    return set().union(*(tools_with_folders(entry, nas) for nas in entry.get("nas", [])))
 
 
-def _clean_roots(label: str, value: Any) -> List[str]:
+def folders_of(entry: Mapping[str, Any], nas: str) -> Dict[str, Tuple[bool, bool]]:
+    """What the page shows of a client's folders on one NAS: by path, whether it may
+    change files there and whether it may delete them."""
+    tools = tools_with_folders(entry, nas)
+    return {
+        path: (
+            WRITE in allowed and WRITE_TOOLS <= tools,
+            DELETE in allowed and DELETE_TOOLS <= tools,
+        )
+        for path, allowed in folder_access(entry, nas).items()
+    }
+
+
+def client_folders(client: ClientPolicy, nas: str) -> Dict[str, Tuple[bool, bool]]:
+    """The same as `folders_of`, of the policy in force."""
+    tools = client.tools_on(nas)
+    access = client.folder_access.get(nas, {})
+    return {
+        path: (
+            WRITE in access[path] and WRITE_TOOLS <= tools,
+            DELETE in access[path] and DELETE_TOOLS <= tools,
+        )
+        for path in client.folders.get(nas, ())
+    }
+
+
+def _clean_folders(label: str, value: Any) -> Dict[str, Tuple[bool, bool]]:
     if not isinstance(value, list) or len(value) > _MAX_FOLDERS:
         raise SettingsError(f"{label}: give a list of at most {_MAX_FOLDERS} folders")
-    roots: List[str] = []
+    folders: Dict[str, Tuple[bool, bool]] = {}
     for item in value:
-        if not isinstance(item, str):
+        if not isinstance(item, dict) or set(item) != {"path", "write", "delete"}:
+            raise SettingsError(f"{label}: an unexpected setting was given")
+        path, write, delete = item["path"], item["write"], item["delete"]
+        if not isinstance(path, str):
             raise SettingsError(f"{label}: each folder must be text")
-        text = item.strip()
+        if not isinstance(write, bool) or not isinstance(delete, bool):
+            raise SettingsError(f"{label}: write and delete must be on or off")
+        text = path.strip()
         if not text:
             continue
         if len(text) > _MAX_FOLDER_LENGTH or "\\" in text or any(ord(c) < 32 for c in text):
             raise SettingsError(f"{label}: a folder is too long or has a character not allowed")
-        if text not in roots:
-            roots.append(text)
-    return roots
+        if delete and not write:
+            raise SettingsError(f"{label}: a folder that allows delete must allow write too")
+        if folders.get(text, (write, delete)) != (write, delete):
+            raise SettingsError(f"{label}: a folder is listed twice, with different access")
+        folders[text] = (write, delete)
+    return folders
+
+
+def give_nas(entry: Dict[str, Any], nas: str) -> None:
+    """Let a client use one more NAS: with the tools that only read, whatever it has on
+    the others, and with no folder, so it can open no file there until one is listed."""
+    reads = listed_tools(entry, "") & DEFAULT_TOOLS
+    entry["nas"] = [*entry.get("nas", []), nas]
+    entry.setdefault("tools_by_nas", {})[nas] = sorted(reads)
 
 
 def apply_proposal(
@@ -114,12 +152,14 @@ def apply_proposal(
     *,
     restricted_allows: Callable[[str], bool],
     nas_label: Callable[[str], str] = str,
+    known_nas: Container[str] = (),
 ) -> Dict[str, Any]:
     """The policy document with `proposal` applied, as a new dict; `document` is not
     changed. Raises `SettingsError` for anything the page may not change.
 
-    `proposal` is `{"session": {...}, "clients": {name: {"folders": {nas: [...]},
-    "write": bool, "delete": bool}}}`, every part optional."""
+    `proposal` is `{"session": {...}, "clients": {name: {"folders": {nas: [{"path": str,
+    "write": bool, "delete": bool}]}}}}`, every part optional. A NAS of `known_nas` that
+    the client does not have yet is given to it with its first folder there."""
     if not isinstance(proposal, dict) or set(proposal) - {"session", "clients"}:
         raise SettingsError("the change is not in the expected shape")
     new = copy.deepcopy(dict(document))
@@ -146,51 +186,47 @@ def apply_proposal(
     if not isinstance(clients_in, dict):
         raise SettingsError("clients: an unexpected setting was given")
     clients = new.get("clients")
-    active = new.get("active_nas")
+    # Left by an earlier version; every NAS is in use now.
+    new.pop("active_nas", None)
     touched_tools = False
     for name, change in clients_in.items():
         entry = clients.get(name) if isinstance(clients, dict) else None
         if not isinstance(entry, dict):
             raise SettingsError("a client that is not in the policy was named")
-        if not isinstance(change, dict) or set(change) - {"folders", "write", "delete"}:
+        if not isinstance(change, dict) or set(change) - {"folders"}:
             raise SettingsError(f"{name}: an unexpected setting was given")
 
         folders_in = change.get("folders", {})
         if not isinstance(folders_in, dict):
             raise SettingsError(f"{name}: folders must be given per NAS")
-        for nas, roots in folders_in.items():
+        for nas, listed in folders_in.items():
+            wanted = _clean_folders(f"{name} on {nas_label(nas)}", listed)
             if nas not in entry.get("nas", []):
-                raise SettingsError(f"{name}: a NAS that this client does not use was named")
-            if active is not None and nas != active:
-                # A page opened before the owner chose another NAS: its switches would
-                # now be about the wrong one.
-                raise SettingsError("Another device was connected meanwhile. Reload this page.")
-            cleaned = _clean_roots(f"{name} on {nas_label(nas)}", roots)
+                if nas not in known_nas:
+                    # A page opened before the owner removed that NAS.
+                    raise SettingsError("A device was removed meanwhile. Reload this page.")
+                if not wanted:
+                    continue
+                give_nas(entry, nas)
+            if wanted == folders_of(entry, nas):
+                continue
+            # From here on each folder says what is allowed in it, and the list of tools
+            # says nothing about changing files.
+            tools = listed_tools(entry, nas)
+            rest = tools - WRITE_TOOLS - DELETE_TOOLS
+            if rest != tools:
+                if len(entry["nas"]) > 1 or nas in entry.get("tools_by_nas", {}):
+                    entry.setdefault("tools_by_nas", {})[nas] = sorted(rest)
+                else:
+                    entry["tools"] = sorted(rest)
             folders = entry.setdefault("folders", {})
-            if cleaned:
-                folders[nas] = cleaned
+            if wanted:
+                folders[nas] = [
+                    {"path": path, "write": write, "delete": delete}
+                    for path, (write, delete) in wanted.items()
+                ]
             else:
                 folders.pop(nas, None)
-
-        if "write" in change or "delete" in change:
-            for flag in ("write", "delete"):
-                if flag in change and not isinstance(change[flag], bool):
-                    raise SettingsError(f"{name}: {flag} must be on or off")
-            had_tools_key = "tools" in entry
-            tools = effective_tools(entry, active)
-            write = change.get("write", WRITE_TOOLS <= tools)
-            # Deleting without being allowed to write makes no sense, and is not offered.
-            delete = change.get("delete", DELETE_TOOLS <= tools) and write
-            tools = (tools | WRITE_TOOLS) if write else (tools - WRITE_TOOLS)
-            tools = (tools | DELETE_TOOLS) if delete else (tools - DELETE_TOOLS)
-            if active in entry.get("tools_by_nas", {}):
-                entry["tools_by_nas"][active] = sorted(tools)
-            elif active is not None and len(entry.get("nas", [])) > 1:
-                # Only for the NAS in use: `tools` also speaks for the client's others.
-                if tools != effective_tools(entry, active):
-                    entry.setdefault("tools_by_nas", {})[active] = sorted(tools)
-            elif had_tools_key or tools != set(DEFAULT_TOOLS):
-                entry["tools"] = sorted(tools)
             touched_tools = True
 
     if touched_tools:
@@ -209,8 +245,11 @@ def apply_proposal(
     return new
 
 
-def _roots_text(roots: Any) -> str:
-    return ", ".join(roots) if roots else "none"
+def access_text(write: bool, delete: bool) -> str:
+    """What may be done in a folder, in the words the pages use."""
+    if delete:
+        return "read, write and delete"
+    return "read and write" if write else "read only"
 
 
 def describe_changes(
@@ -234,20 +273,20 @@ def describe_changes(
     for name, entry in new_clients.items():
         before = old_clients.get(name) or {}
         for nas in entry.get("nas", []):
-            old_roots = (before.get("folders") or {}).get(nas, [])
-            new_roots = (entry.get("folders") or {}).get(nas, [])
-            if old_roots != new_roots:
-                lines.append(
-                    f"{name} on {nas_label(nas)}: folders {_roots_text(new_roots)} "
-                    f"(was {_roots_text(old_roots)})"
-                )
-        for label, group in (("write access", WRITE_TOOLS), ("delete", DELETE_TOOLS)):
-            was = group <= effective_tools(before, old.get("active_nas"))
-            now = group <= effective_tools(entry, new.get("active_nas"))
-            if was != now:
-                active = new.get("active_nas")
-                where = f"{name} on {nas_label(active)}" if active else name
-                lines.append(f"{where}: {label} {'ON' if now else 'off'}")
+            where = f"{name} on {nas_label(nas)}"
+            if nas not in before.get("nas", []):
+                lines.append(f"{where}: may use this device")
+            was, now = folders_of(before, nas), folders_of(entry, nas)
+            for path in [*now, *(path for path in was if path not in now)]:
+                if path not in now:
+                    lines.append(f"{where}: {path} removed")
+                elif path not in was:
+                    lines.append(f"{where}: {path} added, {access_text(*now[path])}")
+                elif now[path] != was[path]:
+                    lines.append(
+                        f"{where}: {path} is now {access_text(*now[path])} "
+                        f"(was {access_text(*was[path])})"
+                    )
     if old.get("restricted_mode") != new.get("restricted_mode"):
         lines.append(
             "The broker leaves restricted mode (a client now has tools it hides)"
@@ -298,24 +337,25 @@ class SettingsService:
         """What the page shows: the live policy, not a re-read of the file."""
         policy = self._runtime.policy
         session = policy.session
-        labels = self._runtime.nas_labels()
-        clients = []
-        for client in policy.clients.values():
-            clients.append(
-                {
-                    "name": client.name,
-                    "nas": [
-                        {
-                            "alias": nas,
-                            "label": labels[nas],
-                            "roots": list(client.folders.get(nas, ())),
-                        }
-                        for nas in sorted(client.nas)
-                    ],
-                    "write": WRITE_TOOLS <= client.tools,
-                    "delete": DELETE_TOOLS <= client.tools,
-                }
-            )
+        clients = [
+            {
+                "name": client.name,
+                # Every device, also one the client has no access to yet: listing a
+                # folder there is how it gets it.
+                "nas": [
+                    {
+                        "alias": nas,
+                        "label": label,
+                        "folders": [
+                            {"path": path, "write": write, "delete": delete}
+                            for path, (write, delete) in client_folders(client, nas).items()
+                        ],
+                    }
+                    for nas, label in self._runtime.nas_labels().items()
+                ],
+            }
+            for client in policy.clients.values()
+        ]
         return {
             "owner_idle_minutes": session.owner_idle_seconds / 60,
             "owner_absolute_hours": session.owner_absolute_seconds / 3600,
@@ -334,7 +374,11 @@ class SettingsService:
             raise SettingsError(str(error)) from None
         label = self._runtime.nas_label
         new = apply_proposal(
-            base, proposal, restricted_allows=self._restricted_allows, nas_label=label
+            base,
+            proposal,
+            restricted_allows=self._restricted_allows,
+            nas_label=label,
+            known_nas=self._runtime.nas_labels(),
         )
         changes = describe_changes(base, new, label)
         if not changes:

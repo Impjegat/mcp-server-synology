@@ -18,6 +18,7 @@ from broker.policy import (
     DELETE_TOOLS,
     WRITE_TOOLS,
     PolicyError,
+    tools_with_folders,
 )
 from broker.policy_store import PolicyStore
 from private_auth.settings import (
@@ -26,10 +27,25 @@ from private_auth.settings import (
     apply_proposal,
     describe_changes,
     digest_of,
+    folders_of,
 )
 from tests.broker_support import BASE_URLS, Broker, future_expiry
 
 DIGEST = "a" * 64
+
+
+def folder(path, write=False, delete=False):
+    return {"path": path, "write": write, "delete": delete}
+
+
+def on_nas1(*folders):
+    """A proposal's part for one client: exactly these folders on nas1."""
+    return {"folders": {"nas1": list(folders)}}
+
+
+WRITES = on_nas1(folder("/docs", True))
+DELETES = on_nas1(folder("/docs", True, True))
+READS = on_nas1(folder("/docs"))
 
 
 def allows(tool: str) -> bool:
@@ -58,7 +74,9 @@ def base_document():
 
 
 def apply(proposal, document=None):
-    return apply_proposal(document or base_document(), proposal, restricted_allows=allows)
+    return apply_proposal(
+        document or base_document(), proposal, restricted_allows=allows, known_nas=BASE_URLS
+    )
 
 
 class TestSessionTimes:
@@ -138,109 +156,147 @@ class TestShape:
 
     def test_a_client_that_is_not_in_the_policy_is_refused(self):
         with pytest.raises(SettingsError):
-            apply({"clients": {"mallory": {"write": True}}})
+            apply({"clients": {"mallory": WRITES}})
 
     def test_a_client_cannot_have_its_token_nas_or_expiry_changed_here(self):
-        for field in ("token_sha256", "nas", "expires", "tools", "disconnect"):
+        for field in ("token_sha256", "nas", "expires", "tools", "disconnect", "write"):
             with pytest.raises(SettingsError):
                 apply({"clients": {"alice": {field: "x"}}})
 
-    def test_a_nas_the_client_does_not_use_is_refused(self):
-        with pytest.raises(SettingsError):
-            apply({"clients": {"alice": {"folders": {"nas2": ["/docs"]}}}})
+    def test_a_nas_that_is_not_configured_is_refused(self):
+        with pytest.raises(SettingsError, match="Reload"):
+            apply({"clients": {"alice": {"folders": {"nas9": [folder("/docs")]}}}})
 
 
 class TestFolders:
     def test_folders_are_replaced_trimmed_and_deduplicated(self):
-        new = apply(
-            {"clients": {"alice": {"folders": {"nas1": [" /docs ", "", "/photos", "/docs", "  "]}}}}
-        )
-        assert new["clients"]["alice"]["folders"] == {"nas1": ["/docs", "/photos"]}
+        listed = [folder(p) for p in (" /docs ", "", "/photos", "/docs", "  ")]
+        new = apply({"clients": {"alice": on_nas1(*listed)}})
+        assert new["clients"]["alice"]["folders"] == {"nas1": [folder("/docs"), folder("/photos")]}
 
     def test_no_folders_removes_the_entry(self):
-        new = apply({"clients": {"alice": {"folders": {"nas1": ["", " "]}}}})
+        new = apply({"clients": {"alice": on_nas1(folder(""), folder(" "))}})
         assert new["clients"]["alice"]["folders"] == {}
 
     def test_folders_can_be_added_for_a_nas_that_had_none(self):
-        new = apply({"clients": {"bob": {"folders": {"nas2": ["/media"]}}}})
-        assert new["clients"]["bob"]["folders"] == {"nas2": ["/media"]}
+        new = apply({"clients": {"bob": {"folders": {"nas2": [folder("/media")]}}}})
+        assert new["clients"]["bob"]["folders"] == {"nas2": [folder("/media")]}
+
+    def test_a_list_that_says_what_is_already_so_leaves_the_file_as_it_was_written(self):
+        assert apply({"clients": {"alice": READS, "bob": on_nas1()}}) == base_document()
 
     @pytest.mark.parametrize(
-        "roots",
+        "listed",
         [
             "/docs",
-            ["C:\\secret-value\\x"],
-            ["/a\x00b"],
-            [5],
+            ["/docs"],
+            [folder("C:\\secret-value\\x")],
+            [folder("/a\x00b")],
+            [folder(5)],
             [None],
-            ["/x"] * 51,
-            ["/" + "x" * 1030],
+            [folder("/x")] * 51,
+            [folder("/" + "x" * 1030)],
+            [{"path": "/docs"}],
+            [{**folder("/docs"), "tools": []}],
+            [folder("/docs", "yes")],
+            [folder("/docs", True, 1)],
+            [folder("/docs", False, True)],
+            [folder("/docs"), folder("/docs", True)],
         ],
     )
-    def test_a_folder_list_that_is_not_valid_is_refused(self, roots):
+    def test_a_folder_list_that_is_not_valid_is_refused(self, listed):
         with pytest.raises(SettingsError) as error:
-            apply({"clients": {"alice": {"folders": {"nas1": roots}}}})
+            apply({"clients": {"alice": {"folders": {"nas1": listed}}}})
         assert "secret-value" not in str(error.value)
 
     def test_nothing_else_about_the_client_is_touched(self):
-        new = apply({"clients": {"alice": {"folders": {"nas1": ["/photos"]}}}})
+        new = apply({"clients": {"alice": on_nas1(folder("/photos"))}})
         alice = new["clients"]["alice"]
         assert alice["token_sha256"] == DIGEST and alice["expires"] == "2027-06-30"
         assert alice["nas"] == ["nas1"] and "tools" not in alice
         assert new["clients"]["bob"] == base_document()["clients"]["bob"]
 
+    def test_a_first_folder_on_another_device_lets_the_client_use_it_and_only_read(self):
+        old = apply({"clients": {"alice": DELETES}})
+        old["clients"]["alice"]["tools"] = sorted(DEFAULT_TOOLS | WRITE_TOOLS)
+        new = apply({"clients": {"alice": {"folders": {"nas2": [folder("/media")]}}}}, old)
+        alice = new["clients"]["alice"]
+        assert alice["nas"] == ["nas1", "nas2"]
+        assert set(alice["tools_by_nas"]["nas2"]) == DEFAULT_TOOLS
+        lines = describe_changes(old, new)
+        assert lines == [
+            "alice on nas2: may use this device",
+            "alice on nas2: /media added, read only",
+        ]
+        # An empty list for a device it does not have gives it nothing.
+        assert apply({"clients": {"alice": {"folders": {"nas2": []}}}}) == base_document()
 
-class TestWriteAccess:
-    def test_write_access_adds_the_file_changing_tools_and_leaves_restricted_mode(self):
-        new = apply({"clients": {"alice": {"write": True}}})
-        assert set(new["clients"]["alice"]["tools"]) == set(DEFAULT_TOOLS) | WRITE_TOOLS
-        assert not DELETE_TOOLS & set(new["clients"]["alice"]["tools"])
+
+def tools_of(document, name, nas="nas1"):
+    return set(tools_with_folders(document["clients"][name], nas))
+
+
+class TestAccessPerFolder:
+    def test_write_access_brings_the_file_changing_tools_and_leaves_restricted_mode(self):
+        new = apply({"clients": {"alice": WRITES}})
+        assert tools_of(new, "alice") == DEFAULT_TOOLS | WRITE_TOOLS
         assert new["restricted_mode"] is False
 
-    def test_delete_is_its_own_switch_and_needs_write(self):
-        both = apply({"clients": {"alice": {"write": True, "delete": True}}})
-        assert DELETE_TOOLS <= set(both["clients"]["alice"]["tools"])
-        only_delete = apply({"clients": {"alice": {"write": False, "delete": True}}})
-        assert "tools" not in only_delete["clients"]["alice"]
-        assert "restricted_mode" not in only_delete
+    def test_delete_is_its_own_switch(self):
+        new = apply({"clients": {"alice": DELETES}})
+        assert tools_of(new, "alice") == DEFAULT_TOOLS | WRITE_TOOLS | DELETE_TOOLS
 
     def test_turning_it_off_again_restores_the_default_set_and_restricted_mode(self):
-        on = apply({"clients": {"alice": {"write": True, "delete": True}}})
-        off = apply({"clients": {"alice": {"write": False}}}, on)
-        assert set(off["clients"]["alice"]["tools"]) == set(DEFAULT_TOOLS)
+        off = apply({"clients": {"alice": READS}}, apply({"clients": {"alice": DELETES}}))
+        assert tools_of(off, "alice") == DEFAULT_TOOLS
         assert "restricted_mode" not in off
 
     def test_a_client_with_its_own_tool_list_keeps_it(self):
-        new = apply({"clients": {"bob": {"write": True}}})
-        assert (
-            set(new["clients"]["bob"]["tools"]) == {"list_shares", "synology_status"} | WRITE_TOOLS
-        )
-        back = apply({"clients": {"bob": {"write": False}}}, new)
+        new = apply({"clients": {"bob": WRITES}})
+        assert tools_of(new, "bob") == {"list_shares", "synology_status"} | WRITE_TOOLS
+        assert tools_of(new, "bob", "nas2") == {"list_shares", "synology_status"}
+        back = apply({"clients": {"bob": on_nas1()}}, new)
         assert back["clients"]["bob"]["tools"] == ["list_shares", "synology_status"]
+
+    def test_what_a_client_could_change_before_is_shown_on_each_of_its_folders(self):
+        document = base_document()
+        document["clients"]["alice"]["tools"] = sorted(DEFAULT_TOOLS | WRITE_TOOLS | DELETE_TOOLS)
+        document["clients"]["alice"]["folders"] = {"nas1": ["/docs", "/photos"]}
+        document["restricted_mode"] = False
+        alice = document["clients"]["alice"]
+        assert folders_of(alice, "nas1") == {"/docs": (True, True), "/photos": (True, True)}
+
+        new = apply(
+            {"clients": {"alice": on_nas1(folder("/docs", True, True), folder("/photos"))}},
+            document,
+        )
+        assert folders_of(new["clients"]["alice"], "nas1") == {
+            "/docs": (True, True),
+            "/photos": (False, False),
+        }
+        assert describe_changes(document, new) == [
+            "alice on nas1: /photos is now read only (was read, write and delete)"
+        ]
+        # The last one that allowed it takes the tools along.
+        none = apply({"clients": {"alice": on_nas1(folder("/docs"), folder("/photos"))}}, new)
+        assert tools_of(none, "alice") == DEFAULT_TOOLS
 
     def test_a_tool_granted_by_hand_outside_the_page_is_not_removed(self):
         document = base_document()
         document["clients"]["bob"]["tools"] = ["list_shares", "synology_container_stop"]
-        new = apply({"clients": {"bob": {"write": True, "delete": False}}}, document)
-        assert "synology_container_stop" in new["clients"]["bob"]["tools"]
+        new = apply({"clients": {"bob": WRITES}}, document)
+        assert "synology_container_stop" in tools_of(new, "bob")
 
     def test_restricted_mode_stays_off_while_another_tool_still_needs_it(self):
-        document = base_document()
-        document["restricted_mode"] = False
+        document = apply({"clients": {"alice": WRITES}})
         document["clients"]["bob"]["tools"] = ["list_shares", "synology_container_stop"]
-        new = apply({"clients": {"alice": {"write": False}}}, document)
-        assert new["restricted_mode"] is False
+        assert apply({"clients": {"alice": READS}}, document)["restricted_mode"] is False
 
     def test_a_policy_that_turned_restricted_mode_off_by_hand_is_left_alone_otherwise(self):
         document = base_document()
         document["restricted_mode"] = False
-        new = apply({"clients": {"alice": {"folders": {"nas1": ["/photos"]}}}}, document)
-        assert new["restricted_mode"] is False
-
-    @pytest.mark.parametrize("flag", ["write", "delete"])
-    def test_a_switch_must_be_on_or_off(self, flag):
-        with pytest.raises(SettingsError):
-            apply({"clients": {"alice": {flag: "yes"}}})
+        assert apply({"session": {"idle_minutes": 5}}, document)["restricted_mode"] is False
+        assert apply({"clients": {"alice": READS}}, document)["restricted_mode"] is False
 
     def test_every_tool_the_page_can_grant_is_one_the_policy_accepts(self):
         # A name the broker does not register would make every later save fail.
@@ -255,23 +311,24 @@ class TestDescribe:
         new = apply(
             {
                 "session": {"idle_minutes": 30},
-                "clients": {"alice": {"write": True, "folders": {"nas1": ["/docs", "/photos"]}}},
+                "clients": {"alice": on_nas1(folder("/docs", True), folder("/photos"))},
             }
         )
         lines = describe_changes(old, new)
         assert "End a NAS session after being unused for 30 min (was 15 min)" in lines
-        assert "alice on nas1: folders /docs, /photos (was /docs)" in lines
-        assert "alice: write access ON" in lines
+        assert "alice on nas1: /docs is now read and write (was read only)" in lines
+        assert "alice on nas1: /photos added, read only" in lines
         assert any("leaves restricted mode" in line for line in lines)
 
     def test_no_difference_is_no_lines(self):
         assert describe_changes(base_document(), apply({})) == []
 
     def test_turning_something_off_says_off(self):
-        on = apply({"clients": {"alice": {"write": True, "delete": True}}})
-        off = apply({"clients": {"alice": {"write": False}}}, on)
-        lines = describe_changes(on, off)
-        assert "alice: write access off" in lines and "alice: delete off" in lines
+        on = apply({"clients": {"alice": DELETES}})
+        lines = describe_changes(on, apply({"clients": {"alice": READS}}, on))
+        assert "alice on nas1: /docs is now read only (was read, write and delete)" in lines
+        lines = describe_changes(on, apply({"clients": {"alice": on_nas1()}}, on))
+        assert "alice on nas1: /docs removed" in lines
 
     def test_the_digest_follows_the_content_and_not_the_order(self):
         a = {"x": 1, "y": [1, 2]}
@@ -361,7 +418,7 @@ class TestPolicyStore:
         document["deny_paths"] = ["/secret"]
         store.path.write_text(json.dumps(document), encoding="utf-8")
         changed = apply_proposal(
-            store.read(), {"clients": {"alice": {"write": True}}}, restricted_allows=allows
+            store.read(), {"clients": {"alice": WRITES}}, restricted_allows=allows
         )
         store.save(changed)
         saved = store.read()
@@ -427,23 +484,27 @@ class TestServiceView:
         assert view["absolute_hours"] == pytest.approx(1000 / 3600)
         assert view["owner_idle_minutes"] == 10 and view["owner_absolute_hours"] == 1
         alice = next(c for c in view["clients"] if c["name"] == "alice")
-        assert alice["write"] is False
-        (nas1,) = alice["nas"]
-        assert (nas1["alias"], nas1["roots"]) == ("nas1", ["/docs"])
+        # Every device, also the one alice has nothing on: that is where it is given.
+        nas1, nas2 = alice["nas"]
+        assert (nas1["alias"], nas1["folders"]) == ("nas1", [folder("/docs")])
+        assert (nas2["alias"], nas2["folders"]) == ("nas2", [])
         bob = next(c for c in view["clients"] if c["name"] == "bob")
         assert [n["alias"] for n in bob["nas"]] == ["nas1", "nas2"]
 
 
 class TestPrepare:
     def test_a_proposal_that_changes_nothing_holds_nothing(self, service):
-        prepared = service.prepare({"clients": {"alice": {"folders": {"nas1": ["/docs"]}}}})
+        prepared = service.prepare({"clients": {"alice": READS}})
         assert prepared.digest == "" and prepared.changes == []
         assert service._pending == {}
 
     def test_it_says_what_would_change_and_writes_nothing(self, service):
         before = service.store.path.read_bytes()
-        prepared = service.prepare({"clients": {"alice": {"write": True}}})
-        assert "alice: write access ON" in prepared.changes
+        prepared = service.prepare({"clients": {"alice": WRITES}})
+        assert (
+            "alice on Synology (nas1.example.test): /docs is now read and write (was read only)"
+            in prepared.changes
+        )
         assert len(prepared.digest) == 64
         assert service.store.path.read_bytes() == before
 
@@ -451,17 +512,17 @@ class TestPrepare:
         with pytest.raises(SettingsError, match="may not exceed"):
             service.prepare({"session": {"idle_minutes": 600}})  # more than the 1000 s total
         with pytest.raises(SettingsError):
-            service.prepare({"clients": {"alice": {"folders": {"nas1": ["/"]}}}})
+            service.prepare({"clients": {"alice": on_nas1(folder("/"))}})
 
     def test_a_read_only_policy_is_said_to_be_read_only(self, service, monkeypatch):
         monkeypatch.setattr(service.store, "writable", lambda: False)
         with pytest.raises(SettingsError, match="read-only"):
-            service.prepare({"clients": {"alice": {"write": True}}})
+            service.prepare({"clients": {"alice": WRITES}})
 
     def test_a_broken_policy_file_is_reported_and_not_replaced(self, service):
         service.store.path.write_text("not json", encoding="utf-8")
         with pytest.raises(SettingsError, match="JSON"):
-            service.prepare({"clients": {"alice": {"write": True}}})
+            service.prepare({"clients": {"alice": WRITES}})
         assert service.store.path.read_text(encoding="utf-8") == "not json"
 
 
@@ -470,26 +531,31 @@ class TestCommit:
         old_policy = broker.runtime.policy
         changes = commit(
             service,
-            {"clients": {"alice": {"write": True, "folders": {"nas1": ["/docs", "/photos"]}}}},
+            {"clients": {"alice": on_nas1(folder("/docs", True), folder("/photos"))}},
         )
-        assert "alice: write access ON" in changes
+        assert (
+            "alice on Synology (nas1.example.test): /docs is now read and write (was read only)"
+            in changes
+        )
         assert broker.runtime.policy is not old_policy
         alice = broker.runtime.policy.clients["alice"]
         assert WRITE_TOOLS <= alice.tools and alice.folders["nas1"] == ("/docs", "/photos")
         saved = json.loads(service.store.path.read_text(encoding="utf-8"))
-        assert saved["clients"]["alice"]["folders"] == {"nas1": ["/docs", "/photos"]}
+        assert saved["clients"]["alice"]["folders"] == {
+            "nas1": [folder("/docs", True), folder("/photos")]
+        }
         assert saved["restricted_mode"] is False
 
     def test_the_broker_leaves_restricted_mode_when_a_client_gets_write_tools(
         self, service, broker
     ):
-        commit(service, {"clients": {"alice": {"write": True}}})
+        commit(service, {"clients": {"alice": WRITES}})
         assert broker.restricted_calls == [False]
 
     def test_nothing_that_identifies_a_client_changes(self, service, broker):
         digests = {n: c.token_sha256 for n, c in broker.runtime.policy.clients.items()}
         expiries = {n: c.expires_at for n, c in broker.runtime.policy.clients.items()}
-        commit(service, {"clients": {"alice": {"write": True}}, "session": {"idle_minutes": 1}})
+        commit(service, {"clients": {"alice": WRITES}, "session": {"idle_minutes": 1}})
         after = broker.runtime.policy.clients
         assert {n: c.token_sha256 for n, c in after.items()} == digests
         assert {n: c.expires_at for n, c in after.items()} == expiries
@@ -497,7 +563,7 @@ class TestCommit:
     def test_a_client_is_served_by_a_new_executor_with_the_new_tools(self, service, broker):
         before = broker.runtime.executor_for("alice")
         assert "create_file" not in before._allowed_tools
-        commit(service, {"clients": {"alice": {"write": True}}})
+        commit(service, {"clients": {"alice": WRITES}})
         after = broker.runtime.executor_for("alice")
         assert after is not before and "create_file" in after._allowed_tools
 
@@ -513,7 +579,7 @@ class TestCommit:
         )
         alice_before = {t.name for t in await broker.runtime.list_tools("alice")}
 
-        commit(service, {"clients": {"bob": {"write": True}}})
+        commit(service, {"clients": {"bob": WRITES}})
 
         assert config.restricted_mode is False  # the switch really did flip
         alice_after = {t.name for t in await broker.runtime.list_tools("alice")}
@@ -526,7 +592,7 @@ class TestCommit:
 
     def test_signed_in_sessions_are_kept(self, service, broker):
         broker.sign_in("alice", "nas1")
-        commit(service, {"clients": {"alice": {"folders": {"nas1": ["/photos"]}}}})
+        commit(service, {"clients": {"alice": on_nas1(folder("/photos"))}})
         assert broker.sessions.get("alice", "nas1", touch=False) is not None
 
     def test_a_shorter_session_limit_applies_to_sessions_already_open(self, service, broker):
@@ -538,7 +604,7 @@ class TestCommit:
         assert broker.logged_out.wait(2)
 
     def test_a_change_can_be_confirmed_only_once(self, service):
-        prepared = service.prepare({"clients": {"alice": {"write": True}}})
+        prepared = service.prepare({"clients": {"alice": WRITES}})
         service.commit(prepared.digest)
         with pytest.raises(SettingsError, match="expired"):
             service.commit(prepared.digest)
@@ -554,14 +620,14 @@ class TestCommit:
         assert broker.runtime.policy is before
 
     def test_a_change_that_waits_too_long_expires(self, service, broker):
-        prepared = service.prepare({"clients": {"alice": {"write": True}}})
+        prepared = service.prepare({"clients": {"alice": WRITES}})
         broker.clock.advance(SettingsService.PENDING_SECONDS + 1)
         with pytest.raises(SettingsError, match="expired"):
             service.commit(prepared.digest)
         assert "restricted_mode" not in json.loads(service.store.path.read_text(encoding="utf-8"))
 
     def test_a_file_edited_after_the_change_was_prepared_is_not_overwritten(self, service, broker):
-        prepared = service.prepare({"clients": {"alice": {"write": True}}})
+        prepared = service.prepare({"clients": {"alice": WRITES}})
         document = json.loads(service.store.path.read_text(encoding="utf-8"))
         document["deny_paths"] = ["/edited-by-hand"]
         service.store.path.write_text(json.dumps(document), encoding="utf-8")
@@ -585,7 +651,7 @@ class TestCommit:
             raise OSError("disk full")
 
         monkeypatch.setattr(service.store, "save", fail)
-        prepared = service.prepare({"clients": {"alice": {"write": True}}})
+        prepared = service.prepare({"clients": {"alice": WRITES}})
         before = broker.runtime.policy
         with pytest.raises(SettingsError, match="could not be written"):
             service.commit(prepared.digest)

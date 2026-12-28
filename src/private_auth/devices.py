@@ -1,9 +1,10 @@
 # src/private_auth/devices.py - The NAS units the owner manages from the private page.
 #
-# Which NAS the broker is connected to, and the list to choose from: add one, change
-# where it is or what it is called, approve its certificate, remove it. One action at a
-# time, each worked out and checked first (`prepare`) and applied only after a fresh
-# passkey check bound to exactly that action (`commit`), as with the other settings.
+# The list of them: add one, change where it is or what it is called, approve its
+# certificate, remove it. One action at a time, each worked out and checked first
+# (`prepare`) and applied only after a fresh passkey check bound to exactly that action
+# (`commit`), as with the other settings. Every NAS in the list is in use. The account to
+# sign in as is not kept here: it is chosen at each client's sign-in.
 #
 # An address decides where the NAS password is sent, so a new one is tried first, over
 # HTTPS and with nothing secret in the request. If its certificate is not trusted, the
@@ -11,9 +12,9 @@
 # from then on only a NAS with exactly that certificate is talked to there (`nas_tls`),
 # whatever name it was issued for. Nothing here turns verification off.
 #
-# settings.json holds the units and the policy file holds which one is in use, and each
-# action writes one of the two, except a removal: that takes the NAS out of the policy
-# first, so a failure in between leaves an unused unit and nothing worse.
+# settings.json holds the units and the policy file which of them each client may use, so
+# adding and removing write both, one after the other. In between there is only ever a unit
+# that no client can use, and nothing worse.
 
 import copy
 import re
@@ -28,12 +29,12 @@ import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
-from broker.policy import DEFAULT_TOOLS, PolicyError
+from broker.policy import PolicyError
 from broker.policy_store import PolicyStore
 from broker.runtime import BrokerRuntime
-from nas_names import clean_name
+from nas_names import UNNAMED, clean_name
 from private_auth.discovery import Found, find
-from private_auth.settings import Prepared, SettingsError, digest_of, effective_tools
+from private_auth.settings import Prepared, SettingsError, digest_of, give_nas
 from utils import nas_tls
 from utils.nas_tls import pin_for
 
@@ -171,19 +172,11 @@ class DeviceService:
 
     # -- what the page shows ---------------------------------------------------
 
-    def in_use(self) -> List[str]:
-        """The NAS units the clients are on: one, once the owner has chosen."""
-        policy = self._runtime.policy
-        if policy.active_nas is not None:
-            return [policy.active_nas]
-        return sorted({nas for client in policy.clients.values() for nas in client.nas})
-
     def writable(self) -> bool:
         return self._config.settings_writable() and self._store.writable()
 
     def view(self) -> Dict[str, Any]:
         labels = self._runtime.nas_labels()
-        in_use = self.in_use()
         devices = []
         for nas, cfg in dict(self._config.nas_configs).items():
             host, port = _address(cfg)
@@ -191,17 +184,14 @@ class DeviceService:
                 {
                     "nas": nas,
                     "label": labels.get(nas, nas),
-                    "name": clean_name(cfg.get("name")),
+                    "name": _called(cfg),
                     "host": host,
                     "port": port,
-                    "username": cfg.get("username", ""),
-                    "in_use": nas in in_use,
                     "own_certificate": bool(cfg.get("ca_file") or cfg.get("certificate_sha256")),
                 }
             )
         return {
             "devices": devices,
-            "connected_to": in_use[0] if len(in_use) == 1 else None,
             "writable": self.writable(),
         }
 
@@ -219,8 +209,7 @@ class DeviceService:
             {
                 "host": found.host,
                 "port": found.port,
-                "label": (found.model or "Synology NAS")
-                + (f" ({found.name})" if found.name else ""),
+                "label": (found.model or UNNAMED) + (f" ({found.name})" if found.name else ""),
                 "listed": (found.host, found.port) in listed,
             }
             for found in heard
@@ -235,7 +224,6 @@ class DeviceService:
         if not isinstance(request, dict):
             raise SettingsError("the change is not in the expected shape")
         steps = {
-            "connect": self._prepare_connect,
             "add": self._prepare_add,
             "edit": self._prepare_edit,
             "certificate": self._prepare_certificate,
@@ -274,12 +262,12 @@ class DeviceService:
         if held is None or held.expires <= self._clock():
             raise SettingsError("That change has expired. Make it again.")
         with self._applying:
-            if held.action == "connect":
-                self._save_policy(held)
-            elif held.action == "remove":
+            if held.action == "remove":
                 self._apply_remove(held)
             else:
                 self._apply_entry(held)
+                if held.action == "add":
+                    self._give_to_every_client(held.nas)
         return held.changes
 
     # -- actions -----------------------------------------------------------------
@@ -316,43 +304,15 @@ class DeviceService:
             raise SettingsError(str(error)) from None
         return new, base
 
-    def _prepare_connect(self, request: Dict[str, Any]) -> _Pending:
-        nas = self._known(request)
-        base = self._read_policy()
-        in_use = self.in_use()
-        if in_use == [nas]:
-            return self._hold("connect", nas, [])
-        new = copy.deepcopy(base)
-        new["active_nas"] = nas
-        clients = [c for c in (new.get("clients") or {}).values() if isinstance(c, dict)]
-        first_time = not any(nas in client.get("nas", []) for client in clients)
-        if first_time:
-            # A NAS nobody was ever given: every client gets it with what only reads, and
-            # with no folder, so it can open no file there until the owner lists one.
-            for client in clients:
-                reads = effective_tools(client, base.get("active_nas")) & DEFAULT_TOOLS
-                client["nas"] = [*client.get("nas", []), nas]
-                client.setdefault("tools_by_nas", {})[nas] = sorted(reads)
-        label = self._runtime.nas_label
-        others = ", ".join(label(other) for other in in_use if other != nas)
-        changes = [f"Connect to {label(nas)}"]
-        if others:
-            changes.append(
-                f"Sessions on {others} end; each client's folders and access there are kept"
-            )
-        if first_time:
-            changes.append(
-                f"Every client starts on {label(nas)} with no folders and no write access"
-            )
-        return self._hold("connect", nas, changes, policy=self._checked_policy(new, base))
-
     def _prepare_remove(self, request: Dict[str, Any]) -> _Pending:
         nas = self._known(request)
         label = self._runtime.nas_label(nas)
-        if nas in self.in_use():
-            raise SettingsError(f"{label} is in use. Connect to another device first.")
+        if len(self._config.nas_configs) < 2:
+            raise SettingsError(f"{label} is the only device. Add another one first.")
         base = self._read_policy()
         new = copy.deepcopy(base)
+        if new.get("active_nas") == nas:  # left by an earlier version
+            del new["active_nas"]
         for name, client in (new.get("clients") or {}).items():
             if nas not in client.get("nas", []):
                 continue
@@ -365,11 +325,14 @@ class DeviceService:
                     if not client[part]:
                         del client[part]
         policy = self._checked_policy(new, base) if new != base else None
-        changes = [f"Remove {label}, with each client's folders and access there"]
+        changes = [
+            f"Remove {label}, with each client's folders and access there",
+            f"Sessions on {label} end",
+        ]
         return self._hold("remove", nas, changes, policy=policy)
 
     def _fields(self, request: Dict[str, Any], nas: Optional[str]) -> Dict[str, Any]:
-        """The address, account and name that were typed, checked."""
+        """The address and name that were typed, checked."""
         host = _text(request.get("host"), "Address", 253).rstrip("/").lower()
         if not _HOST.fullmatch(host) or ".." in host:
             raise SettingsError(
@@ -390,13 +353,13 @@ class DeviceService:
                 "Name: at most 40 letters, digits, spaces and . + - _ ( ), starting with a "
                 "letter or digit"
             )
-        if name:
+        # "Synology" is what one without a name is called, so more than one may be.
+        if name and name != UNNAMED:
             taken = {k.casefold() for k in self._config.nas_configs if k != nas}
             taken |= {v.casefold() for k, v in self._runtime.nas_labels().items() if k != nas}
             if name.casefold() in taken:
                 raise SettingsError("Name: another device is already called that.")
-        account = _text(request.get("username"), "Account", 256)
-        return {"host": host, "port": port, "username": account, "name": name or None}
+        return {"host": host, "port": port, "name": name or UNNAMED}
 
     def _try_address(self, host: str, port: int, verify: Any) -> Tuple[str, List[str]]:
         """The fingerprint of the certificate to approve for an address ("" if none is
@@ -421,10 +384,11 @@ class DeviceService:
         fingerprint, about = self._try_address(
             fields["host"], fields["port"], self._config.verify_ssl
         )
-        shown = fields["name"] or "Synology NAS"
-        account = f", account {fields['username']}" if fields["username"] else ""
-        changes = [f"Add {shown} at {fields['host']}, port {fields['port']}{account}", *about]
-        fields = {key: value for key, value in fields.items() if value is not None}
+        changes = [
+            f"Add {fields['name']} at {fields['host']}, port {fields['port']}",
+            *about,
+            "Every client may use it, with no folders until you add some",
+        ]
         return self._hold("add", self._free_id(), changes, fields=fields, fingerprint=fingerprint)
 
     def _free_id(self) -> str:
@@ -452,12 +416,9 @@ class DeviceService:
             changes += [f"{label}: address {fields['host']}, port {fields['port']}", *about]
             # Another address may be another NAS: it is asked again at the next sign-in.
             fields.update(ca_file=None, certificate_sha256=None, model=None, hostname=None)
-        if fields["username"] != now.get("username", ""):
-            changes.append(f"{label}: account {fields['username'] or 'typed at each sign-in'}")
-        if changes and nas in self.in_use():
             changes.append(f"Sessions on {label} end")
-        if (fields["name"] or "") != clean_name(now.get("name")):
-            changes.append(f"{label}: called {fields['name'] or 'by its model'}")
+        if fields["name"] != (_called(now) or UNNAMED):
+            changes.append(f"{label}: called {fields['name']}")
         return self._hold("edit", nas, changes, fields=fields, fingerprint=fingerprint)
 
     def _prepare_certificate(self, request: Dict[str, Any]) -> _Pending:
@@ -475,9 +436,7 @@ class DeviceService:
 
     # -- applying ------------------------------------------------------------------
 
-    def _save_policy(self, held: _Pending) -> None:
-        assert held.policy is not None
-        new, base = held.policy
+    def _save_policy(self, new: Dict[str, Any], base: Dict[str, Any]) -> None:
         try:
             policy = self._store.save(new, based_on=base)
         except PolicyError as error:
@@ -486,11 +445,21 @@ class DeviceService:
             raise SettingsError("The policy file could not be written.") from None
         self._runtime.apply_policy(policy)
 
+    def _give_to_every_client(self, nas: str) -> None:
+        base = self._read_policy()
+        new = copy.deepcopy(base)
+        new.pop("active_nas", None)
+        for client in (new.get("clients") or {}).values():
+            give_nas(client, nas)
+        self._save_policy(new, base)
+
     def _apply_remove(self, held: _Pending) -> None:
-        if held.nas in self.in_use():  # chosen in another window meanwhile
-            raise SettingsError("That device is in use now. Connect to another one first.")
+        before = self._config.nas_configs.get(held.nas)
+        if before is None or len(self._config.nas_configs) < 2:  # another window's doing
+            raise SettingsError("The devices changed meanwhile. Reload the page.")
+        self._runtime.nas_removed(before)
         if held.policy is not None:
-            self._save_policy(held)
+            self._save_policy(*held.policy)
         if not self._config.change_nas(held.nas, None, new=False):
             raise SettingsError(
                 "settings.json could not be changed, so the device is still listed."
@@ -506,8 +475,15 @@ class DeviceService:
         after = self._config.nas_configs[held.nas]
         if before is None:
             return
-        if any(before.get(key) != after.get(key) for key in ("base_url", "username", "verify_ssl")):
+        if any(before.get(key) != after.get(key) for key in ("base_url", "verify_ssl")):
             self._runtime.nas_changed(held.nas, before)
+
+
+def _called(cfg: Dict[str, Any]) -> str:
+    """The name a NAS was given, or "" while it has none. One listed before names were
+    asked for goes by its model."""
+    name = clean_name(cfg.get("name")) or clean_name(cfg.get("model"))
+    return "" if name == UNNAMED else name
 
 
 def _address(cfg: Dict[str, Any]) -> Tuple[str, int]:

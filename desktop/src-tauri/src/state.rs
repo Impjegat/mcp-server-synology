@@ -40,9 +40,10 @@ pub const START_DEADLINE_SECONDS: u64 = 60;
 /// (3: a file save ended a working sign-in; 4: an extra step before the fingerprint;
 /// 5: a log full of routine requests; 6: a passkey step stuck behind an error box;
 /// 7: a file search that always failed; 8: a NAS shown as "nas1", not by its model;
-/// 9: a self-signed certificate refused at the NAS's IP address). A broker that reports
+/// 9: a self-signed certificate refused at the NAS's IP address; 10: write and delete
+/// access per client only, one account and one NAS at a time). A broker that reports
 /// less, or none, is older.
-pub const REQUIRED_LEVEL: u32 = 9;
+pub const REQUIRED_LEVEL: u32 = 10;
 
 /// The commit this app was built from: the broker version "Update Broker" fetches.
 pub const BROKER_COMMIT: &str = env!("BROKER_COMMIT");

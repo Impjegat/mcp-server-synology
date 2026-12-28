@@ -74,7 +74,7 @@ class TestAnUploadSendsTheSessionWhereDsmReadsIt:
     def test_api_and_session_are_in_the_address_and_the_rest_in_the_body(self, nas, upload):
         fake = nas()
         fs = _fs()
-        fs._verify_location = lambda path: None  # no folder policy in this test
+        fs._verify_location = lambda path, **_: None  # no folder policy in this test
 
         upload(fs)
 
@@ -102,7 +102,7 @@ class TestAnUploadSendsTheSessionWhereDsmReadsIt:
         )
         nas({UPLOAD: [failure]})
         fs = _fs()
-        fs._verify_location = lambda path: None
+        fs._verify_location = lambda path, **_: None
 
         with pytest.raises(Exception) as error:
             fs.create_file("/docs/a.txt", "hello")
@@ -137,7 +137,7 @@ def broker(monkeypatch):
 def _skip_folder_check(monkeypatch):
     from filestation.synology_filestation import SynologyFileStation
 
-    monkeypatch.setattr(SynologyFileStation, "_verify_location", lambda self, path: None)
+    monkeypatch.setattr(SynologyFileStation, "_verify_location", lambda self, path, **_: None)
 
 
 async def _save(broker):

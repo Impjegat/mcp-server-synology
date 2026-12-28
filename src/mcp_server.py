@@ -1,10 +1,11 @@
 # src/mcp_server.py - MCP Server for Synology NAS operations
 
 import asyncio
+import contextvars
 import json
 import logging
 import traceback
-from typing import Any, Callable, Dict, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
 import urllib3
@@ -39,6 +40,11 @@ from nfs import SynologyNFS
 from usermanagement import SynologyUserManager
 from utils.redact import redact
 from utils.synology_api import SynologyAPIClient
+
+# The tool a call is running, for the check of what a client may call on which NAS.
+_running_tool: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "running_tool", default=None
+)
 
 # Container Manager tool suffixes (paired with the "synology_container_"
 # prefix) that are read-only/monitoring-shaped: listing, inspecting, logs,
@@ -293,12 +299,21 @@ class SynologyMCPServer:
         allowed_tools: Optional[Iterable[str]] = None,
         folder_policy: Optional[FolderPolicy] = None,
         session_bridge: Optional[SessionBridge] = None,
+        tools_by_nas: Optional[Mapping[str, Iterable[str]]] = None,
+        accounts: Optional[Callable[[str], str]] = None,
     ):
         # Broker mode runs one executor per client. These limit it to that
-        # client's NAS aliases, tools and folders, and tie its sessions to
-        # the broker's session manager. All None: the single-process server.
+        # client's NAS aliases, tools (on any NAS, and on each) and folders, tie
+        # its sessions to the broker's session manager and say which NAS account
+        # the client uses. All None: the single-process server.
         self._allowed_nas = None if allowed_nas is None else frozenset(allowed_nas)
         self._allowed_tools = None if allowed_tools is None else frozenset(allowed_tools)
+        self._tools_by_nas = (
+            None
+            if tools_by_nas is None
+            else {alias: frozenset(tools) for alias, tools in tools_by_nas.items()}
+        )
+        self._account_for = accounts
         self.folder_policy = folder_policy
         self.session_bridge = session_bridge
         self._generations: Dict[str, int] = {}  # base_url -> generation installed
@@ -1012,6 +1027,7 @@ class SynologyMCPServer:
             logger.debug(message)
             return self._error_result(message)
 
+        running = _running_tool.set(name)
         # Nothing but the unknown-tool MCPError above may escape past here: the
         # SDK would send an unexpected exception's text to the client as-is.
         # Building the result is inside the try for the same reason.
@@ -1055,6 +1071,8 @@ class SynologyMCPServer:
             logger.warning(message)
             self._log_traceback()
             return self._error_result(message)
+        finally:
+            _running_tool.reset(running)
 
     def _redact_tool_result(self, result: list[types.TextContent]) -> list[types.TextContent]:
         """Redact known/likely secrets from a tool response before it leaves the process.
@@ -1112,6 +1130,23 @@ class SynologyMCPServer:
         )
 
     def _get_base_url(self, arguments: dict) -> str:
+        """The NAS a call is for (`_find_base_url`), refused if the tool that is
+        running is not one this client may call there. Every tool that reaches a NAS
+        gets its address here."""
+        base_url = self._find_base_url(arguments)
+        tool = _running_tool.get()
+        if self._tools_by_nas is not None:
+            # An unknown tool (a call that did not come through `_run_tool`, or a thread
+            # that was not given its context) is in nobody's list, so it is refused.
+            alias = next((n for n, u in self.nas_name_map.items() if u == base_url), None)
+            if alias is None or tool not in self._tools_by_nas.get(alias, ()):
+                raise AuthorizationDenied(
+                    f"{AUTHORIZATION_DENIED}: tool '{tool or 'unknown'}' is not permitted for this client "
+                    "on that NAS."
+                )
+        return base_url
+
+    def _find_base_url(self, arguments: dict) -> str:
         """Get base URL from arguments or config.
 
         Accepts either:
@@ -1150,6 +1185,14 @@ class SynologyMCPServer:
                     "Use nas_name with one of the names from synology_list_nas."
                 )
             return base_url
+
+        # With several in use, a guess could change files on the wrong one.
+        if config.auth_mode == "broker" and len(self.sessions) > 1:
+            labels = nas_labels(config.nas_configs)
+            raise Exception(
+                "More than one NAS is connected. Say which with nas_name. Available: "
+                f"{[labels.get(n, n) for n in self.nas_name_map]}"
+            )
 
         # Fall back to first connected session
         if self.sessions:
@@ -1453,6 +1496,8 @@ class SynologyMCPServer:
                 nas_cfg = config.get_synology_config(nas_name)
                 url = nas_cfg.get("base_url", "unknown")
                 username = nas_cfg.get("username", "unknown")
+                if self._account_for is not None:
+                    username = self._account_for(nas_name)
                 note = nas_cfg.get("note", "")
 
                 # Check if connected
