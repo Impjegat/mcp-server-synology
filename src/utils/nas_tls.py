@@ -13,10 +13,12 @@
 # by mistake is refused there as a CA file that does not exist, so it fails closed.
 
 import re
+import ssl
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 
 _PREFIX = "pin-sha256:"
 
@@ -35,7 +37,17 @@ class _PinnedAdapter(HTTPAdapter):
 
     def __init__(self, pin: str):
         self._fingerprint = pin.removeprefix(_PREFIX)
+        # A context of its own, with no CAs in it: none has a say here. Left to itself
+        # urllib3 loads the system's, and on Windows OpenSSL then looks for a folder that
+        # is not there and the failure can surface later as a broken read of the reply.
+        self._context = create_urllib3_context(cert_reqs=ssl.CERT_NONE)
         super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=self._context, **kwargs)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        return super().proxy_manager_for(proxy, ssl_context=self._context, **kwargs)
 
     def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
         if not re.fullmatch(r"[0-9a-f]{64}", self._fingerprint):
