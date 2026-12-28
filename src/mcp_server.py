@@ -323,7 +323,7 @@ class SynologyMCPServer:
             # configuration, not from a login.
             self.nas_name_map = {
                 name: cfg["base_url"]
-                for name, cfg in config.nas_configs.items()
+                for name, cfg in dict(config.nas_configs).items()
                 if self._nas_allowed(name)
             }
         # Single source of truth for tool dispatch — see _build_tool_registry.
@@ -500,7 +500,7 @@ class SynologyMCPServer:
         client = SynologyAPIClient(
             base_url,
             session_id,
-            verify_ssl=config.verify_ssl,
+            verify_ssl=config.verify_for(base_url),
             syno_token=self.syno_tokens.get(base_url),
         )
         try:
@@ -582,7 +582,7 @@ class SynologyMCPServer:
             self.filestation_instances[base_url] = SynologyFileStation(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
                 max_file_content_size=config.max_file_content_size,
                 folder_guard=self._folder_guard(base_url),
@@ -599,7 +599,7 @@ class SynologyMCPServer:
             self.downloadstation_instances[base_url] = SynologyDownloadStation(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
                 folder_guard=self._folder_guard(base_url),
             )
@@ -615,7 +615,7 @@ class SynologyMCPServer:
             self.health_instances[base_url] = SynologyHealth(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -630,7 +630,7 @@ class SynologyMCPServer:
             self.container_instances[base_url] = SynologyContainer(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -645,7 +645,7 @@ class SynologyMCPServer:
             self.nfs_instances[base_url] = SynologyNFS(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -660,7 +660,7 @@ class SynologyMCPServer:
             self.usermgr_instances[base_url] = SynologyUserManager(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -699,7 +699,7 @@ class SynologyMCPServer:
 
                 if base_url not in self.auth_instances:
                     self.auth_instances[base_url] = SynologyAuth(
-                        base_url, verify_ssl=config.verify_ssl
+                        base_url, verify_ssl=config.verify_for(base_url)
                     )
 
                 auth = self.auth_instances[base_url]
@@ -1142,7 +1142,7 @@ class SynologyMCPServer:
                 # host still names the same NAS, and use the configured
                 # spelling from here on (sessions are keyed by it).
                 wanted = self._normalise_url(base_url)
-                for name, cfg in config.nas_configs.items():
+                for name, cfg in dict(config.nas_configs).items():
                     if self._nas_allowed(name) and self._normalise_url(cfg["base_url"]) == wanted:
                         return cfg["base_url"]
                 raise AuthorizationDenied(
@@ -1250,7 +1250,9 @@ class SynologyMCPServer:
 
         # Create or get auth instance
         if base_url not in self.auth_instances:
-            self.auth_instances[base_url] = SynologyAuth(base_url, verify_ssl=config.verify_ssl)
+            self.auth_instances[base_url] = SynologyAuth(
+                base_url, verify_ssl=config.verify_for(base_url)
+            )
 
         auth = self.auth_instances[base_url]
         auth.on_relogin = self._resync_session_after_relogin

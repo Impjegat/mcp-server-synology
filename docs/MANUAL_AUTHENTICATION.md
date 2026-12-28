@@ -132,8 +132,10 @@ One file, read at start-up, never writable by the AI. See [`config/broker.exampl
 | `clients.<name>.expires` | **Required.** When this client's grant ends: a date (`2027-06-30`, good through the whole of that day, UTC) or a datetime with a time zone (`2027-06-30T12:00:00Z`), at most a year after the broker starts and not before the year 2000. From then its token is refused. See [Renewing or revoking a client](#renewing-or-revoking-a-client) |
 | `clients.<name>.nas` | The NAS units (names from `settings.json`) this client may use |
 | `clients.<name>.tools` | The tools it may call. Omit it for the default set: browsing, file reading and monitoring ([`TOOL_CATALOG.md`](TOOL_CATALOG.md), "On by default") |
+| `clients.<name>.tools_by_nas` | Per NAS, the tools it may call there in place of `tools`. The settings page writes it, so that access on one NAS says nothing about another. It needs `active_nas` |
 | `clients.<name>.folders` | Per NAS, the folders it may reach. Anything outside is refused, including through symbolic links. A folder listing or a search shows only what is inside, and the NFS share list only the shares these folders reach (a share that merely holds one of them appears by name alone, with none of its NFS rules) |
 | `clients.<name>.disconnect` | Whether it may end a session (default `true`) |
+| `active_nas` | The one NAS the broker is connected to (its key in `settings.json`), chosen on the settings page. Clients then reach that one only; what they have on the others stays in the file. Without it, a client reaches every NAS it lists |
 | `deny_paths` | Folders refused for every client, however they are reached: a symbolic link, or a second share onto the same place, that leads into one is refused too |
 | `session` | `idle_seconds` (default 900), `absolute_seconds` (default 28800, never extended by use) and `pending_seconds` (default 300) for the NAS sessions; `owner_idle_seconds` (default 600) and `owner_absolute_seconds` (default 3600, at most 24 hours) for your own sign-in to the private page. The [settings page](#changing-settings-from-the-private-page) edits all but `pending_seconds` |
 | `restricted_mode` | `true` or `false`. When present it decides whether restricted mode applies, in place of `settings.json`. The settings page's write switch sets it |
@@ -254,13 +256,25 @@ Beyond signing in one client at a time, the page (and the [desktop app](../deskt
 
 ## Changing settings from the private page
 
-`/settings` changes three things, and only these: **how long sessions last** (your own sign-in to the page, and the NAS sessions the broker holds), **which folders each client may reach**, and **whether each client may change files** (create, rename and move) and, as a separate switch, **delete them**. Everything else in the policy (who the clients are, their token digests, which NAS they use, when their grants end, `deny_paths`, any tool outside the file-changing set) is carried over exactly.
+`/settings` chooses and manages the NAS units ([below](#choosing-and-adding-a-nas)). Apart from that it changes three things, and only these: **how long sessions last** (your own sign-in to the page, and the NAS sessions the broker holds), **which folders each client may reach**, and **whether each client may change files** (create, rename and move) and, as a separate switch, **delete them**. Everything else in the policy (who the clients are, their token digests, when their grants end, `deny_paths`, any tool outside the file-changing set) is carried over exactly.
 
 A save is two steps. The page first says what it would change, then asks for **your passkey again**, bound to exactly that change; only the passkey's answer lets the broker apply it. A wrong, cancelled, expired or replayed passkey changes nothing. The new policy is checked by the same parser that reads it at start-up before anything is written, written to a temporary file and moved into place in one step, and the old file is kept beside it as `broker-policy.json.previous`. A file edited by hand between the two steps is not overwritten.
 
 It takes effect at once, with no restart: each client's tools and folders are the new ones on its next call, and clients stay connected, because a NAS session is not an authorization (that is judged on every call). Changing a session limit applies to sessions already open: shortening can end one immediately, and lengthening lets one run longer than it was promised. **A write grant works only inside the client's folders**, because every file-changing tool goes through the same folder checks as reading; with no folders, nothing can be created.
 
 The policy file must be writable by the broker's own account. The container template mounts the configuration directory read-only (`:ro`), and then the page says the policy is read-only and offers no save; remove `:ro` from that mount if you want to use the page there, and accept that the broker can then rewrite its own policy. Client tokens and grants are never changed from the page, so adding or revoking a client, and renewing a grant, stay file edits and a restart.
+
+### Choosing and adding a NAS
+
+**Synology devices**, at the top of the settings page, holds every NAS the broker knows. Each action says what it would do and then asks for your passkey, like the other settings.
+
+- **Connect to** chooses the one NAS the broker is connected to, for every client. Sessions and waiting sign-ins on the other end at once, and AI requests that name it are refused. Folders, write access and delete access are kept per NAS, so they are there again when you go back. A NAS that no client was ever given starts with no folders and only the tools that read.
+- **Add a device** takes an address, a port, the account to sign in as and, if you like, a name (otherwise it is called by its model after the first sign-in). It never takes a password. **Find on my network** fills in the address of a Synology that answers there; a firewall, a router or a container network can keep it from hearing one, and typing the address always works.
+- **The certificate** is checked before a device is added or moved to another address, with a request that carries nothing secret. If nothing vouches for it, you are shown its SHA-256 fingerprint and can approve it for that one NAS; compare it with DSM's (Control Panel, Security, Certificate). It is kept in `nas-certificates/` beside `settings.json` and named by `ca_file` in the NAS's entry. A certificate issued for another name, or expired, cannot be approved: use the name in it as the address, or renew it. When a NAS has renewed its own certificate, **Check certificate** lets you approve the new one.
+- **Save** changes the address, account or name. Another address or account ends that NAS's sessions.
+- **Remove** is offered for a NAS that is not in use.
+
+`settings.json` must be writable by the broker's own account for this, as the policy must be for the rest. The file before the last change is kept as `settings.json.previous`.
 
 ### Adding a passkey from the private page
 

@@ -3,9 +3,10 @@
 # Three things, and only these: how long sessions last (the owner's own sign-in to
 # the page, and the NAS sessions the broker holds), which folders each client may
 # reach, and whether each client may change files (and, separately, delete them).
-# Everything else in the policy (who the clients are, their token digests, which
-# NAS they use, when their grant ends, the denied folders, any tool outside the
-# file-changing set) is carried over exactly as the administrator wrote it.
+# Everything else in the policy (who the clients are, their token digests, when their grant ends, the denied folders, any tool outside the
+# file-changing set) is carried over exactly as the administrator wrote it. Which NAS
+# they use is chosen in the page's devices section (devices.py). Folders and file
+# changes are per NAS, and what is changed here is for the one in use.
 #
 # A change is worked out on the policy file's JSON, validated by `parse_policy`
 # before anything is written, and applied only after the owner has confirmed that
@@ -75,8 +76,19 @@ def _seconds_text(seconds: int) -> str:
     return f"{seconds} s"
 
 
-def _tools_of(entry: Mapping[str, Any]) -> set:
+def effective_tools(entry: Mapping[str, Any], active_nas: Any) -> set:
+    """The tools a client's entry gives it on the NAS in use: the ones for that NAS if
+    it has any of its own (`tools_by_nas`), else `tools`, else the default."""
+    by_nas = entry.get("tools_by_nas") or {}
+    if active_nas is not None and active_nas in by_nas:
+        return set(by_nas[active_nas])
     return set(entry["tools"]) if "tools" in entry else set(DEFAULT_TOOLS)
+
+
+def _tools_anywhere(entry: Mapping[str, Any]) -> set:
+    """Every tool a client's entry gives it on any NAS. Restricted mode is one setting
+    for all of them, so a grant on a NAS not in use now still counts."""
+    return effective_tools(entry, None).union(*(entry.get("tools_by_nas") or {}).values())
 
 
 def _clean_roots(label: str, value: Any) -> List[str]:
@@ -134,6 +146,7 @@ def apply_proposal(
     if not isinstance(clients_in, dict):
         raise SettingsError("clients: an unexpected setting was given")
     clients = new.get("clients")
+    active = new.get("active_nas")
     touched_tools = False
     for name, change in clients_in.items():
         entry = clients.get(name) if isinstance(clients, dict) else None
@@ -148,6 +161,10 @@ def apply_proposal(
         for nas, roots in folders_in.items():
             if nas not in entry.get("nas", []):
                 raise SettingsError(f"{name}: a NAS that this client does not use was named")
+            if active is not None and nas != active:
+                # A page opened before the owner chose another NAS: its switches would
+                # now be about the wrong one.
+                raise SettingsError("Another device was connected meanwhile. Reload this page.")
             cleaned = _clean_roots(f"{name} on {nas_label(nas)}", roots)
             folders = entry.setdefault("folders", {})
             if cleaned:
@@ -160,13 +177,19 @@ def apply_proposal(
                 if flag in change and not isinstance(change[flag], bool):
                     raise SettingsError(f"{name}: {flag} must be on or off")
             had_tools_key = "tools" in entry
-            tools = _tools_of(entry)
+            tools = effective_tools(entry, active)
             write = change.get("write", WRITE_TOOLS <= tools)
             # Deleting without being allowed to write makes no sense, and is not offered.
             delete = change.get("delete", DELETE_TOOLS <= tools) and write
             tools = (tools | WRITE_TOOLS) if write else (tools - WRITE_TOOLS)
             tools = (tools | DELETE_TOOLS) if delete else (tools - DELETE_TOOLS)
-            if had_tools_key or tools != set(DEFAULT_TOOLS):
+            if active in entry.get("tools_by_nas", {}):
+                entry["tools_by_nas"][active] = sorted(tools)
+            elif active is not None and len(entry.get("nas", [])) > 1:
+                # Only for the NAS in use: `tools` also speaks for the client's others.
+                if tools != effective_tools(entry, active):
+                    entry.setdefault("tools_by_nas", {})[active] = sorted(tools)
+            elif had_tools_key or tools != set(DEFAULT_TOOLS):
                 entry["tools"] = sorted(tools)
             touched_tools = True
 
@@ -177,7 +200,7 @@ def apply_proposal(
             not restricted_allows(tool)
             for entry in (clients or {}).values()
             if isinstance(entry, dict)
-            for tool in _tools_of(entry)
+            for tool in _tools_anywhere(entry)
         )
         if needs_unrestricted:
             new["restricted_mode"] = False
@@ -219,9 +242,12 @@ def describe_changes(
                     f"(was {_roots_text(old_roots)})"
                 )
         for label, group in (("write access", WRITE_TOOLS), ("delete", DELETE_TOOLS)):
-            was, now = group <= _tools_of(before), group <= _tools_of(entry)
+            was = group <= effective_tools(before, old.get("active_nas"))
+            now = group <= effective_tools(entry, new.get("active_nas"))
             if was != now:
-                lines.append(f"{name}: {label} {'ON' if now else 'off'}")
+                active = new.get("active_nas")
+                where = f"{name} on {nas_label(active)}" if active else name
+                lines.append(f"{where}: {label} {'ON' if now else 'off'}")
     if old.get("restricted_mode") != new.get("restricted_mode"):
         lines.append(
             "The broker leaves restricted mode (a client now has tools it hides)"

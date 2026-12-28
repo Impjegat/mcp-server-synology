@@ -1,6 +1,7 @@
 # Name and choose your Synology NAS
 
-Status: Step 1 done; steps 2 and 3 to follow
+Status: Shipped — PR #47
+GitHub PR: [Impjegat/mcp-server-synology#47](https://github.com/Impjegat/mcp-server-synology/pull/47)
 Initiated: 2026-12-28
 
 The app calls a NAS by its model (DS923+) instead of `nas1`, and Settings gains a Synology devices section. `nas1` stays as the hidden key the policy, sessions and folder limits use.

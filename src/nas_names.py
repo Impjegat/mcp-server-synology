@@ -39,6 +39,7 @@ def nas_labels(
     case), and none is another NAS's id, so a name always means one NAS.
 
     `unnamed` is what to call a NAS that has no name or model yet, in place of its id."""
+    configs = dict(configs)  # the owner may add or remove one meanwhile
     base = {
         alias: clean_name(cfg.get("name"))
         or clean_name(cfg.get("model"))
