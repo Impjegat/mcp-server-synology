@@ -427,7 +427,9 @@ class TestServiceView:
         assert view["absolute_hours"] == pytest.approx(1000 / 3600)
         assert view["owner_idle_minutes"] == 10 and view["owner_absolute_hours"] == 1
         alice = next(c for c in view["clients"] if c["name"] == "alice")
-        assert alice["write"] is False and alice["nas"] == [{"alias": "nas1", "roots": ["/docs"]}]
+        assert alice["write"] is False
+        (nas1,) = alice["nas"]
+        assert (nas1["alias"], nas1["roots"]) == ("nas1", ["/docs"])
         bob = next(c for c in view["clients"] if c["name"] == "bob")
         assert [n["alias"] for n in bob["nas"]] == ["nas1", "nas2"]
 

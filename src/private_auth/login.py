@@ -172,8 +172,12 @@ class LoginService:
         deadline: float = DEFAULT_DEADLINE_SECONDS,
         limiter: Optional[RateLimiter] = None,
         clock: Callable[[], float] = time.monotonic,
+        on_signed_in: Optional[Callable[[str, str, Optional[str]], None]] = None,
     ):
         self._runtime = runtime
+        # Told of each session that was adopted (NAS, session id, SynoToken), so the
+        # NAS's model can be read with it. It must not block or raise.
+        self._on_signed_in = on_signed_in
         self._deadline = deadline
         self._runner = runner or (lambda payload: run_worker(payload, deadline=deadline))
         # Three wrong answers in five minutes locks that client and NAS for ten:
@@ -271,6 +275,8 @@ class LoginService:
                 self._runtime.end_unadopted_session(pending.owner, pending.nas, sid, token)
                 return LoginOutcome(False, "request_withdrawn", _WITHDRAWN)
             self._limiter.reset(self._key(pending))
+            if self._on_signed_in is not None:
+                self._on_signed_in(pending.nas, sid, token)
             return LoginOutcome(True, "connected", "Connected.")
 
         code = str(result.get("code", "unknown"))

@@ -5,14 +5,18 @@
 import json
 import logging
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
+
+from nas_names import clean_name
 
 # Setup logger
 logger = logging.getLogger("synology-mcp")
@@ -179,8 +183,16 @@ SETTINGS_JSON_EXAMPLE = """
 """
 
 
+# What a NAS is called (see nas_names.py). None is a credential.
+_IDENTITY_FIELDS = ("name", "model", "hostname")
+
+
 class SynologyConfig:
     """Configuration manager for Synology MCP Server."""
+
+    # Held while settings.json is read, changed and written back, so two changes made
+    # at once cannot lose one another.
+    _settings_lock = threading.Lock()
 
     def __init__(self, env_file: Optional[str] = None):
         """Initialize configuration from settings.json."""
@@ -213,10 +225,18 @@ class SynologyConfig:
         entry has been built from it. Left alone, the entries would keep the
         earlier value: the services, which read `verify_ssl` from here, would
         trust the configured CA bundle while the private login, which reads it
-        from the entry, would use ordinary system trust. There is no per-NAS TLS
-        setting, so this one is the only source."""
+        from the entry, would use ordinary system trust. A NAS with a certificate of
+        its own (`ca_file`, one the owner approved on the private page) is verified
+        against that instead; both paths read it from the entry (`verify_for`)."""
         for entry in self.nas_configs.values():
-            entry["verify_ssl"] = self.verify_ssl
+            entry["verify_ssl"] = entry.get("ca_file") or self.verify_ssl
+
+    def verify_for(self, base_url: str) -> Any:
+        """How to verify the certificate of the NAS at `base_url`."""
+        for entry in list(self.nas_configs.values()):
+            if entry.get("base_url") == base_url:
+                return entry.get("verify_ssl", self.verify_ssl)
+        return self.verify_ssl
 
     def _finish_broker_mode(self) -> None:
         """Reject stored credentials and unverified TLS, and turn a bare
@@ -488,6 +508,98 @@ class SynologyConfig:
             self.nas_configs[nas_name]["device_id"] = device_id
         return True
 
+    def save_nas_identity(self, nas_name: str, fields: Dict[str, str]) -> bool:
+        """Write what a NAS is called (`name`, `model`, `hostname`) into its entry in
+        settings.json, read fresh from disk so everything else in the file survives.
+        Never a credential, so broker mode may do it. Returns whether it was saved."""
+        if set(fields) - set(_IDENTITY_FIELDS):
+            raise ValueError("only a NAS's name, model and host name are saved here")
+        with self._settings_lock:
+            try:
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                entry = data["synology"][nas_name]
+                entry.update(fields)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return False
+            return self._atomic_write_settings(data)
+
+    @staticmethod
+    def _entry_extras(nas_info: Dict[str, Any]) -> Dict[str, Any]:
+        """The optional parts of a NAS's entry: what it is called, and the certificate
+        it is verified against if that is its own."""
+        extras = {
+            key: clean_name(nas_info.get(key))
+            for key in _IDENTITY_FIELDS
+            if clean_name(nas_info.get(key))
+        }
+        ca_file = nas_info.get("ca_file")
+        if isinstance(ca_file, str) and ca_file.strip():
+            # A bare name is a file beside settings.json. One that is missing is not
+            # replaced by anything: every connection to that NAS then fails.
+            path = CONFIG_DIR / ca_file.strip()
+            if not path.exists():
+                logger.warning("The certificate file of a NAS (its ca_file) cannot be found")
+            extras["ca_file"] = str(path)
+        return extras
+
+    def settings_writable(self) -> bool:
+        """Whether settings.json is there and can be rewritten by this process."""
+        return os.access(SETTINGS_FILE, os.W_OK) and os.access(SETTINGS_FILE.parent, os.W_OK)
+
+    def nas_entries_on_disk(self) -> Dict[str, Any]:
+        """The `synology` section of settings.json as it is now, or {}."""
+        try:
+            section = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")).get("synology")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return section if isinstance(section, dict) else {}
+
+    def change_nas(self, nas_name: str, fields: Optional[Dict[str, Any]], *, new: bool) -> bool:
+        """Broker mode only: add a NAS (`new`), change one, or remove it (`fields` None)
+        in settings.json and in this process. A field given as None is taken out of the
+        entry, and everything else in the file is kept. The file before the change is
+        kept beside it as `settings.json.previous`. Returns whether it was saved; if
+        not, nothing changed."""
+        if self.auth_mode != AUTH_MODE_BROKER:
+            raise ValueError("NAS units are changed this way in broker mode only")
+        allowed = {"host", "port", "username", "ca_file", *_IDENTITY_FIELDS}
+        if fields is not None and set(fields) - allowed:
+            raise ValueError("a NAS entry has no such setting")
+        with self._settings_lock:
+            try:
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                section = data["synology"]
+                if new == (nas_name in section):
+                    return False
+                if fields is None:
+                    del section[nas_name]
+                else:
+                    entry = {**section.get(nas_name, {}), **fields}
+                    section[nas_name] = {k: v for k, v in entry.items() if v is not None}
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+            previous = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".previous")
+            try:
+                shutil.copy2(SETTINGS_FILE, previous)
+                self._restrict_file_permissions(previous)
+            except OSError:
+                pass  # a missing backup must not stop a valid change
+            if not self._atomic_write_settings(data):
+                return False
+            if fields is None:
+                self.nas_configs.pop(nas_name, None)
+            else:
+                info = section[nas_name]
+                extras = self._entry_extras(info)
+                self.nas_configs[nas_name] = {
+                    "base_url": f"https://{info['host']}:{info.get('port', 5001)}",
+                    "username": info.get("username", ""),
+                    "verify_ssl": extras.get("ca_file") or self.verify_ssl,
+                    "note": info.get("note", ""),
+                    **extras,
+                }
+            return True
+
     def _load_settings(self):
         """Load all settings from XDG config directory (~/.config/synology-mcp/settings.json)."""
         self.nas_configs: Dict[str, Dict[str, Any]] = {}
@@ -520,6 +632,7 @@ class SynologyConfig:
                     port = nas_info.get("port", 5001)
                     username = nas_info.get("username", "")
                     broker_mode = self.auth_mode == AUTH_MODE_BROKER
+                    identity = self._entry_extras(nas_info)
                     if broker_mode:
                         # Endpoint metadata only. A credential here is a
                         # configuration error; record which field, never its
@@ -568,6 +681,7 @@ class SynologyConfig:
                             "username": username,
                             "verify_ssl": self.verify_ssl,
                             "note": nas_info.get("note", ""),
+                            **identity,
                         }
                         continue
 
@@ -579,6 +693,7 @@ class SynologyConfig:
                         "note": nas_info.get("note", ""),
                         "otp_code": otp_code,
                         "device_id": device_id,
+                        **identity,
                     }
 
                 # Load server settings (override env vars if present)

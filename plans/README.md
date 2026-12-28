@@ -54,3 +54,5 @@ What is not done is the user's: choosing and proving the broker's host, the cuto
 - [`desktop-app-round-2`](shipped/2026-11-14-desktop-app-round-2/PLAN.md) — what the first real use asked for: a lean window with nothing in the browser, **Update Broker** and **Trust certificate** in the app, and **Add a passkey** on the settings page
 
 As above, what is left is the user's: the checks that need the real broker's account, certificate and passkey, listed at the end of each plan. Deploying the broker code to its host is now a button in the app.
+
+**NAS units (2026-12-28)** — [`nas-devices`](shipped/2026-12-28-nas-devices/PLAN.md): a NAS is called by its model, and the settings page chooses, adds and finds the units.

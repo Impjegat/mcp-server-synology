@@ -625,5 +625,13 @@ _LEVEL_1_ROUTES = {
     "GET /static/passkeys.js",
 }
 # Level 3 added no route: it marks the fix for a file save ending a sign-in.
-# Nor did levels 4 to 6 (the passkey prompt, the log's routine requests, the stuck prompt).
+# Nor did levels 4 to 7 (the passkey prompt, the log's routine requests, the stuck prompt,
+# the fixed file search).
 ROUTES_AT_LEVEL = {level: _LEVEL_1_ROUTES for level in range(1, 8)}
+# Level 8: a NAS is called by its model, and the settings page manages the NAS units.
+ROUTES_AT_LEVEL[8] = _LEVEL_1_ROUTES | {
+    "POST /api/devices/find",
+    "POST /api/devices/begin",
+    "POST /api/devices/commit",
+    "GET /static/devices.js",
+}

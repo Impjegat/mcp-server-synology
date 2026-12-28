@@ -151,12 +151,16 @@ def _private_settings(args: argparse.Namespace):
     }
 
 
-def _start_private_login(runtime, private, logger, log_buffer=None, settings=None):
+def _start_private_login(
+    runtime, private, logger, log_buffer=None, settings=None, learner=None, devices=None
+):
     """Run the private login on its own port, in a background thread, and return
     `(server, thread)`. Its sessions, passkeys and attempt limits live only in
     this process; it shares nothing with the MCP listener but the broker's own
     session manager. `log_buffer` is the in-memory log the owner may read there,
-    and `settings` what the owner may change there after a fresh passkey check."""
+    `settings` what the owner may change there after a fresh passkey check,
+    `devices` which NAS units there are and which one is in use, and
+    `learner` reads what model a NAS is once somebody has signed in to it."""
     import threading
 
     import uvicorn
@@ -170,13 +174,14 @@ def _start_private_login(runtime, private, logger, log_buffer=None, settings=Non
     )
     app = create_private_app(
         runtime,
-        LoginService(runtime),
+        LoginService(runtime, on_signed_in=learner.signed_in if learner else None),
         owner,
         allowed_origins=[private["origin"]],
         allowed_hosts=private["allowed_hosts"],
         secure_cookies=private["secure_cookies"],
         log_buffer=log_buffer,
         settings=settings,
+        devices=devices,
     )
     server = uvicorn.Server(
         uvicorn.Config(
@@ -204,6 +209,7 @@ def serve(args: argparse.Namespace) -> int:
 
     import uvicorn
 
+    from broker.identity import IdentityLearner
     from broker.policy import PolicyError, load_policy
     from broker.runtime import BrokerRuntime
     from broker.server import create_broker_app
@@ -280,15 +286,18 @@ def serve(args: argparse.Namespace) -> int:
     )
     app = create_broker_app(runtime, policy, allowed_hosts=allowed_hosts)
     from broker.policy_store import PolicyStore
+    from private_auth.devices import DeviceService
     from private_auth.settings import SettingsService
 
-    settings = SettingsService(
-        PolicyStore(policy_path, known_nas=config.get_nas_names(), known_tools=known_tools),
-        runtime,
-        registry._is_tool_allowed,
-    )
+    # The table itself, not its names now: the owner can add a NAS while this runs.
+    store = PolicyStore(policy_path, known_nas=config.nas_configs, known_tools=known_tools)
+    settings = SettingsService(store, runtime, registry._is_tool_allowed)
+    devices = DeviceService(config, store, runtime, config.get_config_dir() / "nas-certificates")
+    learner = IdentityLearner(config.nas_configs, config.save_nas_identity)
     private_server = (
-        _start_private_login(runtime, private, logger, log_buffer, settings) if private else None
+        _start_private_login(runtime, private, logger, log_buffer, settings, learner, devices)
+        if private
+        else None
     )
     if private is None:
         logger.warning(

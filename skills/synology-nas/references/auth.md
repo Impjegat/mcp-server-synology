@@ -55,7 +55,7 @@ Don't preface a workflow with `synology_login`. It's noise 99% of the time and c
 
 Every operational tool accepts:
 
-- `nas_name` — the identifier from settings.json (e.g., `"nas1"`, `"backup"`). Preferred.
+- `nas_name` — the name `synology_list_nas` gives (e.g., `"DS923+"`), or the key from settings.json (e.g., `"nas1"`). Preferred.
 - `base_url` — full HTTPS URL like `"https://192.168.1.100:5001"`. Fallback when the NAS isn't configured. Plain `http://` is rejected. With manual authentication, only a configured NAS is accepted.
 
 In restricted mode (the default), once any NAS is configured, `synology_login` (legacy) refuses a `base_url` that isn't one of the configured NAS units — so a one-off login to an unconfigured NAS needs `RESTRICTED_MODE=false`.

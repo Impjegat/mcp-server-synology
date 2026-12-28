@@ -46,7 +46,7 @@ If the user mentions a NAS by name (e.g. "the backup NAS", "nas2"), match it to 
 
 Every operational tool accepts an optional target argument:
 
-- `nas_name` (preferred) — the identifier from settings.json, e.g. `"nas1"`.
+- `nas_name` (preferred) — the name `synology_list_nas` gives, e.g. `"DS923+"`. The key from settings.json (`"nas1"`) works too.
 - `base_url` — fallback when the NAS isn't in settings.json.
 
 Pass at most one. Omit both only when there's a single NAS configured.

@@ -25,7 +25,9 @@ from broker.policy import Policy, PolicyError, parse_policy
 class PolicyStore:
     def __init__(self, path: Path, *, known_nas: Iterable[str], known_tools: Iterable[str]):
         self._path = Path(path)
-        self._known_nas = frozenset(known_nas)
+        # Kept as given, not copied: the broker passes its own table of NAS units, which
+        # the owner can add to and remove from while it runs.
+        self._known_nas = known_nas
         self._known_tools = frozenset(known_tools)
         self._lock = threading.Lock()
 
@@ -49,7 +51,7 @@ class PolicyStore:
 
     def validate(self, document: Dict[str, Any], *, now: Optional[float] = None) -> Policy:
         return parse_policy(
-            document, known_nas=self._known_nas, known_tools=self._known_tools, now=now
+            document, known_nas=list(self._known_nas), known_tools=self._known_tools, now=now
         )
 
     def writable(self) -> bool:

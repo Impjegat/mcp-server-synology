@@ -557,7 +557,7 @@ class TestTheLoginPage:
             page = (await http.get(location)).text
 
         facts = dict(re.findall(r"<dt>([^<]+)</dt><dd>([^<]*)</dd>", page))
-        assert facts["NAS"] == "nas1"
+        assert facts["NAS"] == "Synology NAS (nas1.example.test)"
         assert facts["Account"] == "reader"
         assert facts["Requested by"] == "alice"
         assert facts["Folders it may reach"] == "/docs, /photos/2026"

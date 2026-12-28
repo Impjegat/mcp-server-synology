@@ -16,6 +16,7 @@
 #   - passwords, codes and sessions never appear in a URL, a cookie, a log line,
 #     a response body or a redirect.
 
+import asyncio
 import contextvars
 import datetime
 import html
@@ -24,7 +25,7 @@ import logging
 import re
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -42,6 +43,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from broker.policy import GRANT_WARN_SECONDS
 from broker.runtime import BrokerRuntime
+from private_auth.devices import DeviceService
 from private_auth.logbuffer import RingLogHandler
 from private_auth.login import LoginService
 from private_auth.owner import ADD_PASSKEY_BINDING
@@ -80,7 +82,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      sign-in ends. No new page; raised so the app offers Update Broker for it.
 #   7: File search works on DSM 7.3.2, with other NAS fixes taken from the original
 #      project. No new page; raised so the app offers Update Broker for it.
-PRIVATE_PAGE_LEVEL = 7
+#   8: A NAS is called by its model (DS923+), the Clients page has one list per NAS, and
+#      the settings page chooses and manages the NAS units.
+PRIVATE_PAGE_LEVEL = 8
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -232,14 +236,16 @@ body.bare h1,body.bare nav{display:none}
 h1{font-size:1.15rem;margin:0 0 1rem}
 body.web h1{font-size:1.4rem}
 h2{font-size:.8rem;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:1.8rem 0 .2rem}
+h2.nas{font-size:1rem;letter-spacing:0;text-transform:none;color:var(--fg);margin:1.4rem 0 .3rem}
+h2.nas:first-child{margin-top:0}
 a{color:var(--accent)}
 nav{margin:0 0 1rem}
 nav a{margin-right:1rem}
 label{display:block;margin:.9rem 0 .25rem;font-weight:600}
 label.check{display:flex;gap:.5rem;align-items:center;font-weight:400;margin:.5rem 0}
-input[type=password],input[type=text],input[type=number],textarea{width:100%;padding:.5rem;font:inherit;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+input[type=password],input[type=text],input[type=number],select,textarea{width:100%;padding:.5rem;font:inherit;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
 textarea{font:.85rem/1.5 ui-monospace,Consolas,monospace;resize:vertical}
-input:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 button{font:inherit;padding:.45rem 1rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);cursor:pointer}
 button:hover:not(:disabled){border-color:var(--accent)}
 button:disabled{opacity:.55;cursor:default}
@@ -248,12 +254,16 @@ body.bare button{width:100%;margin:0}
 form.inline{display:inline}
 form.narrow,.narrow{max-width:26rem}
 .bar{display:flex;gap:.5rem;margin-top:1rem}
+.row{display:flex;gap:.5rem}
+.row select,.row>div:first-child{flex:1}
+.row>div.port{width:6.5rem}
+.found{display:grid;gap:.4rem;margin-top:.8rem}
+.found button{text-align:left}
 table{border-collapse:collapse;width:100%}
 th,td{text-align:left;padding:.5rem .4rem;border-bottom:1px solid var(--line);vertical-align:middle}
 th{font-size:.8rem;color:var(--muted);font-weight:600}
 td.num{white-space:nowrap}
 td.sel,th.sel{width:2rem;padding-right:0}
-table.clients td:nth-child(4){white-space:nowrap}
 table.clients th.c,table.clients td.c{text-align:center}
 .sdot{display:inline-block;width:.8rem;height:.8rem;border-radius:50%;background:var(--muted);cursor:help;vertical-align:middle}
 .sdot.ok{background:var(--ok)}
@@ -264,7 +274,7 @@ table.clients th.c,table.clients td.c{text-align:center}
 .facts{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1.2rem;margin:0 0 .6rem}
 .facts dt{color:var(--muted)}
 .facts dd{margin:0}
-.note{margin:1rem 0 0;padding:.55rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:.9rem}
+.note{overflow-wrap:anywhere;margin:1rem 0 0;padding:.55rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:.9rem}
 .note.error,.error{border-color:var(--bad);color:var(--bad)}
 body.bare .note{margin:.6rem 0 0}
 details.client{margin:.6rem 0 0;border:1px solid var(--line);border-radius:8px}
@@ -315,6 +325,18 @@ _DASHBOARD_JS = """
         shown[i].dataset.client === row.client && shown[i].dataset.nas === row.nas);
       if(!same){location.reload();return;}
       data.rows.forEach((row, i) => paint(shown[i], row));
+      // The model is read just after the first sign-in, so the name can change here.
+      table.querySelectorAll('h2[data-nas]').forEach(h => {
+        const nas = data.nas[h.dataset.nas];
+        if(!nas) return;
+        h.textContent = nas.heading;
+        table.querySelectorAll('input.pair').forEach(box => {
+          if(box.dataset.nas === h.dataset.nas){
+            box.dataset.nasName = nas.name;
+            box.setAttribute('aria-label', 'Select ' + box.dataset.client + ' on ' + nas.name);
+          }
+        });
+      });
       table.dataset.signature = data.signature;
       const form = table.closest('form');
       if(form){form.dispatchEvent(new Event('change',{bubbles:true}));}
@@ -359,20 +381,25 @@ _LOGIN_ALL_JS = """
   const msg = document.getElementById('msg');
   const go = document.getElementById('go');
   const drop = document.getElementById('drop');
-  const all = document.getElementById('all');
+  const alls = Array.from(form.querySelectorAll('input.all'));
   const csrf = form.elements.csrf.value;
   let running = false;
-  const boxes = () => Array.from(form.querySelectorAll('input.pair'));
+  const boxes = (within) => Array.from((within || form).querySelectorAll('input.pair'));
   function say(text, bad){msg.textContent = text; msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;}
   function sync(){
-    const list = boxes(), on = list.filter(box => box.checked);
-    all.checked = on.length > 0 && on.length === list.length;
-    all.indeterminate = on.length > 0 && on.length < list.length;
+    const on = boxes().filter(box => box.checked);
+    // One box in the heading of each NAS's list, for that list.
+    alls.forEach(all => {
+      const list = boxes(all.closest('table')), ticked = list.filter(box => box.checked);
+      all.checked = ticked.length > 0 && ticked.length === list.length;
+      all.indeterminate = ticked.length > 0 && ticked.length < list.length;
+    });
     go.disabled = running || !on.some(box => box.dataset.state !== 'connected');
     drop.disabled = running || !on.some(box => box.dataset.state !== 'not connected');
   }
   form.addEventListener('change', (event)=>{
-    if(event.target === all){boxes().forEach(box => {box.checked = all.checked;});}
+    const all = event.target;
+    if(alls.includes(all)){boxes(all.closest('table')).forEach(box => {box.checked = all.checked;});}
     sync();
   });
   sync();
@@ -385,7 +412,7 @@ _LOGIN_ALL_JS = """
     running = true; sync();
     try{
       for(const box of todo){
-        const label = box.dataset.client + ' on ' + box.dataset.nas;
+        const label = box.dataset.client + ' on ' + box.dataset.nasName;
         say('Signing in ' + label + '...', false);
         let response, answer = {};
         try{
@@ -519,6 +546,97 @@ _SETTINGS_JS = """
 # Adds a passkey in three steps: ask, prove a passkey the owner already has (a check
 # bound to "add a passkey" and good for nothing else), then let the device create the
 # new one. `askPasskey`, `b64` and `post` are the helpers that passkey.js defines.
+_DEVICES_JS = """
+(function(){
+  const box = document.getElementById('devices');
+  if(!box) return;
+  const msg = document.getElementById('device-msg');
+  const csrf = box.dataset.csrf;
+  const buttons = () => Array.from(box.querySelectorAll('button'));
+  function say(lines, bad){
+    msg.textContent = '';
+    (Array.isArray(lines) ? lines : [lines]).forEach((line, i)=>{
+      if(i) msg.appendChild(document.createElement('br'));
+      msg.appendChild(document.createTextNode(line));
+    });
+    msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;
+    msg.scrollIntoView({block:'nearest'});
+  }
+  // The same two steps as the other settings: say what it would do, then a passkey for
+  // exactly that.
+  async function run(change, next){
+    const off = buttons().filter(button => !button.disabled);
+    off.forEach(button => {button.disabled = true;});
+    try{
+      if(change.action !== 'connect' && change.action !== 'remove') say('Checking...', false);
+      const begun = await post('/api/devices/begin', {csrf, change});
+      if(begun.status===401 || (begun.status===403 && !begun.data.message)){
+        say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;
+      }
+      if(!begun.data.ok){say(begun.data.message || 'The change was not accepted.', true); return;}
+      if(!begun.data.changes.length){
+        say(change.action === 'certificate' ? 'The certificate is trusted. Nothing to change.' : 'Nothing has changed.', false);
+        return;
+      }
+      say(['Confirm with your passkey to apply:'].concat(begun.data.changes.map(line=>'- ' + line)), false);
+      let credential;
+      try{ credential = await askPasskey(begun.data.options); }
+      catch(error){say('The passkey check was cancelled. Nothing was changed.', true); return;}
+      const done = await post('/api/devices/commit', {csrf, state: begun.data.state, credential});
+      if(!done.data.ok){say(done.data.message || 'The change was not saved.', true); return;}
+      location.href = next;
+    }catch(error){say('The change could not be sent.', true);}
+    finally{off.forEach(button => {button.disabled = false;}); sync();}
+  }
+  const choice = document.getElementById('device-choice'), connect = document.getElementById('device-connect');
+  function sync(){connect.disabled = !choice.value || choice.value === choice.dataset.now;}
+  choice.addEventListener('change', sync); sync();
+  connect.addEventListener('click', ()=>run({action:'connect', nas:choice.value}, '/'));
+  function typed(form){
+    const of = kind => form.querySelector('input[data-kind=' + kind + ']').value;
+    return {host:of('host'), port:Number(of('port')), username:of('username'), name:of('name')};
+  }
+  // Fills the Add form in; nothing is added until the owner presses Add.
+  const search = document.getElementById('device-find');
+  search.addEventListener('click', async ()=>{
+    const form = search.closest('form');
+    form.querySelectorAll('.found').forEach(old => old.remove());
+    search.disabled = true; say('Searching...', false);
+    try{
+      const reply = await post('/api/devices/find', {csrf});
+      if(reply.status===401){say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;}
+      if(!reply.data.ok){say(reply.data.message || 'The search did not work.', true); return;}
+      if(!reply.data.found.length){say('No Synology NAS answered. Type its address instead.', false); return;}
+      msg.hidden = true;
+      const list = document.createElement('div'); list.className = 'found';
+      reply.data.found.forEach(nas=>{
+        const pick = document.createElement('button');
+        pick.type = 'button'; pick.disabled = nas.listed;
+        pick.textContent = nas.label + ', ' + nas.host + (nas.listed ? ' (already listed)' : '');
+        pick.addEventListener('click', ()=>{
+          form.querySelector('input[data-kind=host]').value = nas.host;
+          form.querySelector('input[data-kind=port]').value = nas.port;
+          form.querySelector('input[data-kind=username]').focus();
+        });
+        list.appendChild(pick);
+      });
+      form.appendChild(list);
+    }catch(error){say('The search could not be sent.', true);}
+    finally{search.disabled = false;}
+  });
+  box.querySelectorAll('form.device').forEach(form=>{
+    const nas = form.dataset.nas;
+    form.addEventListener('submit', event=>{
+      event.preventDefault();
+      run(Object.assign(nas ? {action:'edit', nas} : {action:'add'}, typed(form)), '/settings');
+    });
+    form.querySelectorAll('button[data-action]').forEach(button=>{
+      button.addEventListener('click', ()=>run({action:button.dataset.action, nas}, '/settings'));
+    });
+  });
+})();
+"""
+
 _PASSKEYS_JS = """
 (function(){
   const form = document.getElementById('passkeys');
@@ -736,11 +854,13 @@ class PrivateLoginApp:
         log_buffer: Optional[RingLogHandler] = None,
         wall_clock: Callable[[], float] = time.time,
         settings: Optional[SettingsService] = None,
+        devices: Optional[DeviceService] = None,
     ):
         if not allowed_origins or not allowed_hosts:
             raise ValueError("allowed_origins and allowed_hosts are required")
         self.log_buffer = log_buffer
         self.settings = settings
+        self.devices = devices
         # Calendar time, for the dates a client's grant ends. Session deadlines
         # keep using the session manager's own monotonic clock.
         self._wall_clock = wall_clock
@@ -787,6 +907,7 @@ class PrivateLoginApp:
         session value is ever part of it."""
         now = self._wall_clock()
         rows: List[Dict[str, Any]] = []
+        labels = self.runtime.nas_labels()
         for client in self.runtime.policy.clients.values():
             status = self.runtime.sessions.status(client.name)
             grant_left = None if client.expires_at is None else int(client.expires_at - now)
@@ -828,6 +949,7 @@ class PrivateLoginApp:
                     {
                         "client": client.name,
                         "nas": nas,
+                        "nas_name": labels.get(nas, nas),
                         "state": state,
                         # What the dots show, and what they say when hovered over.
                         "state_dot": state_dot,
@@ -847,7 +969,22 @@ class PrivateLoginApp:
                         "grant_soon": grant_left is not None and grant_left <= GRANT_WARN_SECONDS,
                     }
                 )
-        return rows
+        # The page has one list per NAS, so the rows come in that order; the sort is
+        # stable, which keeps the clients in the policy's order within each.
+        return sorted(rows, key=lambda row: row["nas"])
+
+    def _nas_headings(self, rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+        """For each NAS in `rows`, by id: its name, and the heading of its client list,
+        which also says the account every client there signs in as."""
+        headings = {}
+        for row in rows:
+            account = self.login.account_for(row["nas"])
+            headings[row["nas"]] = {
+                "name": row["nas_name"],
+                "heading": f"{row['nas_name']}, "
+                + (f"account {account}" if account else "you type the account"),
+            }
+        return headings
 
     @staticmethod
     def _signature(rows: Sequence[Dict[str, Any]]) -> str:
@@ -990,23 +1127,23 @@ class PrivateLoginApp:
         notice = (
             None if progress and not running else _NOTICES.get(request.query_params.get("m", ""))
         )
-        rows = []
+        headings = self._nas_headings(snapshot)
+        lists: Dict[str, List[str]] = {nas: [] for nas in headings}
         needs_account = False
         for entry in snapshot:
             client = self.runtime.policy.clients[entry["client"]]
-            account = self.login.account_for(entry["nas"])
-            needs_account = needs_account or not account
-            name, nas_name = html.escape(entry["client"]), html.escape(entry["nas"])
+            needs_account = needs_account or not self.login.account_for(entry["nas"])
+            name, nas_id = html.escape(entry["client"]), html.escape(entry["nas"])
+            nas_name = html.escape(entry["nas_name"])
             roots = ", ".join(client.folders.get(entry["nas"], ())) or "none"
             box = (
-                f'<input type="checkbox" class="pair" data-client="{name}" data-nas="{nas_name}" '
-                f'data-state="{html.escape(entry["state"])}" '
+                f'<input type="checkbox" class="pair" data-client="{name}" data-nas="{nas_id}" '
+                f'data-state="{html.escape(entry["state"])}" data-nas-name="{nas_name}" '
                 f'aria-label="Select {name} on {nas_name}">'
             )
-            rows.append(
-                f'<tr data-client="{name}" data-nas="{nas_name}"><td class="sel">{box}</td>'
-                f"<td>{name}</td><td>{nas_name}</td>"
-                f"<td>{html.escape(account) if account else 'you type it'}</td>"
+            lists[entry["nas"]].append(
+                f'<tr data-client="{name}" data-nas="{nas_id}"><td class="sel">{box}</td>'
+                f"<td>{name}</td>"
                 f"<td>{len(client.allowed_tools())}</td><td>{html.escape(roots)}</td>"
                 f'<td class="c">{_dot("expiry", entry["grant_dot"], entry["grant_title"])}</td>'
                 f'<td class="c">{_dot("state", entry["state_dot"], entry["state_title"])}</td></tr>'
@@ -1016,6 +1153,16 @@ class PrivateLoginApp:
             '<input id="username" name="username" type="text" autocomplete="username">'
             if needs_account
             else ""
+        )
+        tables = "".join(
+            f'<h2 class="nas" data-nas="{html.escape(nas)}">{html.escape(headings[nas]["heading"])}</h2>'
+            '<table class="clients"><thead><tr><th class="sel">'
+            '<input type="checkbox" class="all" aria-label="Select all"></th>'
+            "<th>Client</th><th>Tools</th><th>Folders</th>"
+            '<th class="c">Expiry date</th><th class="c">State</th></tr></thead><tbody>'
+            + "".join(rows)
+            + "</tbody></table>"
+            for nas, rows in lists.items()
         )
         # A browser has no app around it, so it keeps a way to end the owner's session.
         end_session = (
@@ -1028,12 +1175,9 @@ class PrivateLoginApp:
             (_notice(notice) if notice else "")
             + '<form id="clients" method="post" action="/login-all" autocomplete="off">'
             + _hidden(session.csrf_token)
-            + f'<table id="rows" class="clients" data-signature="{html.escape(self._signature(snapshot))}">'
-            '<thead><tr><th class="sel"><input type="checkbox" id="all" aria-label="Select all"></th>'
-            "<th>Client</th><th>NAS</th><th>Account</th><th>Tools</th><th>Folders</th>"
-            '<th class="c">Expiry date</th><th class="c">State</th></tr></thead><tbody>'
-            + "".join(rows)
-            + "</tbody></table>"
+            + f'<div id="rows" data-signature="{html.escape(self._signature(snapshot))}">'
+            + tables
+            + "</div>"
             + '<div class="narrow">'
             + username_field
             + '<label for="password">NAS password</label>'
@@ -1082,7 +1226,7 @@ class PrivateLoginApp:
         roots = client.folders.get(pending.nas, ())
         facts = (
             '<dl class="facts">'
-            f"<dt>NAS</dt><dd>{html.escape(pending.nas)}</dd>"
+            f"<dt>NAS</dt><dd>{html.escape(self.runtime.nas_label(pending.nas))}</dd>"
             f"<dt>Account</dt><dd>{html.escape(account) if account else 'not set; you will type it'}</dd>"
             f"<dt>Requested by</dt><dd>{html.escape(client.name)}</dd>"
             f"<dt>Tools it may use</dt><dd>{len(client.allowed_tools())}</dd>"
@@ -1125,7 +1269,11 @@ class PrivateLoginApp:
         )
         form.clear()
         if outcome.ok:
-            logger.info("A private sign-in succeeded for %s on %s", pending.owner, pending.nas)
+            logger.info(
+                "A private sign-in succeeded for %s on %s",
+                pending.owner,
+                self.runtime.nas_label(pending.nas),
+            )
             return RedirectResponse("/?m=connected", status_code=303)
         logger.info("A private sign-in did not complete (%s)", outcome.code)
         if outcome.code == "request_withdrawn":
@@ -1209,7 +1357,13 @@ class PrivateLoginApp:
         if self._owner(request, touch=False) is None:
             return PlainTextResponse("Sign in first", status_code=401)
         rows = self._snapshot()
-        return JSONResponse({"rows": rows, "signature": self._signature(rows)})
+        return JSONResponse(
+            {
+                "rows": rows,
+                "nas": self._nas_headings(rows),
+                "signature": self._signature(rows),
+            }
+        )
 
     async def log_page(self, request: Request) -> Response:
         _, refusal = self._require_owner(request)
@@ -1291,7 +1445,9 @@ class PrivateLoginApp:
         )
         data.clear()
         if outcome.ok:
-            logger.info("A private sign-in succeeded for %s on %s", client_name, nas)
+            logger.info(
+                "A private sign-in succeeded for %s on %s", client_name, self.runtime.nas_label(nas)
+            )
         else:
             logger.info("A private sign-in did not complete (%s)", outcome.code)
         status = {"locked": 429, "in_progress": 409}.get(outcome.code, 200)
@@ -1331,6 +1487,7 @@ class PrivateLoginApp:
                     True,
                 )
             )
+        parts.append(self._devices_section(session))
         parts.append(
             f'<form id="settings" class="narrow" method="post" action="/settings">{_hidden(session.csrf_token)}'
         )
@@ -1356,7 +1513,7 @@ class PrivateLoginApp:
                 alias = html.escape(nas["alias"])
                 field = f"folders-{name}-{alias}"
                 parts.append(
-                    f'<label for="{field}">Folders on {alias}, one per line</label>'
+                    f'<label for="{field}">Folders on {html.escape(nas["label"])}, one per line</label>'
                     f'<textarea id="{field}" rows="4" data-nas="{alias}" spellcheck="false">'
                     f'{html.escape(chr(10).join(nas["roots"]))}</textarea>'
                 )
@@ -1366,7 +1523,92 @@ class PrivateLoginApp:
         )
         parts.append('<div id="msg" class="note" role="status" hidden></div>')
         parts.append(self._passkeys_section(session))
-        return _page("Settings", "".join(parts), scripts=("settings.js", "passkeys.js"), nav=True)
+        return _page(
+            "Settings",
+            "".join(parts),
+            scripts=("settings.js", "devices.js", "passkeys.js"),
+            nav=True,
+        )
+
+    def _devices_section(self, session: OwnerSession) -> str:
+        """Which NAS the broker is connected to, the others to choose from, and the form
+        that adds one."""
+        if self.devices is None:
+            return ""
+        view = self.devices.view()
+        now = view["connected_to"] or ""
+        off = "" if view["writable"] else " disabled"
+        options = "".join(
+            f'<option value="{html.escape(d["nas"])}"{" selected" if d["nas"] == now else ""}>'
+            f'{html.escape(d["label"])}</option>'
+            for d in view["devices"]
+        )
+        if not now:  # several at once, from a policy written by hand
+            options = '<option value="" selected>Choose one</option>' + options
+
+        def form(key: str, title: str, device: Dict[str, Any], buttons: str) -> str:
+            nas = html.escape(str(device.get("nas", "")))
+
+            def field(kind: str, label: str, value: Any, extra: str = "") -> str:
+                return (
+                    f'<div{" class=port" if kind == "port" else ""}>'
+                    f'<label for="device-{key}-{kind}">{label}</label>'
+                    f'<input id="device-{key}-{kind}" data-kind="{kind}" '
+                    f'type="{"number" if kind == "port" else "text"}" '
+                    f'value="{html.escape(str(value))}" autocomplete="off" {extra}{off}></div>'
+                )
+
+            return (
+                f'<details class="client"><summary>{title}</summary>'
+                f'<form class="device body" method="post" action="/settings" data-nas="{nas}">'
+                '<div class="row">'
+                + field("host", "Address", device.get("host", ""), 'spellcheck="false" required')
+                + field("port", "Port", device.get("port", 5001), 'min="1" max="65535" required')
+                + "</div>"
+                + field("username", "NAS account", device.get("username", ""), 'spellcheck="false"')
+                + field(
+                    "name", "Name", device.get("name", ""), 'placeholder="Its model" maxlength="40"'
+                )
+                + f'<div class="bar">{buttons}</div></form></details>'
+            )
+
+        cards = []
+        for device in view["devices"]:
+            buttons = (
+                f'<button type="submit" class="primary"{off}>Save</button>'
+                f'<button type="button" data-action="certificate"{off}>Check certificate</button>'
+            )
+            if not device["in_use"]:
+                buttons += f'<button type="button" data-action="remove"{off}>Remove</button>'
+            cards.append(
+                form(html.escape(device["nas"]), html.escape(device["label"]), device, buttons)
+            )
+        cards.append(
+            form(
+                "new",
+                "Add a device",
+                {},
+                f'<button type="submit" class="primary"{off}>Add</button>'
+                f'<button id="device-find" type="button"{off}>Find on my network</button>',
+            )
+        )
+        note = (
+            ""
+            if view["writable"]
+            else _notice(
+                "settings.json or the policy file is read-only here, so devices can be looked "
+                "at but not changed."
+            )
+        )
+        return (
+            f'<div id="devices" class="narrow" data-csrf="{html.escape(session.csrf_token)}">'
+            f"<h2>Synology devices</h2>{note}"
+            '<label for="device-choice">Connect to</label>'
+            f'<div class="row"><select id="device-choice" data-now="{html.escape(now)}"{off}>{options}</select>'
+            '<button id="device-connect" type="button" disabled>Connect</button></div>'
+            + "".join(cards)
+            + '<div id="device-msg" class="note" role="status" hidden></div></div>'
+        )
 
     def _passkeys_section(self, session: OwnerSession) -> str:
         """The passkeys that sign in to this page, and the form that adds one."""
@@ -1393,19 +1635,55 @@ class PrivateLoginApp:
         return PlainTextResponse("This page needs JavaScript to save settings.", status_code=400)
 
     async def settings_begin(self, request: Request) -> Response:
+        return await self._begin_change(request, self.settings, "proposal")
+
+    async def settings_commit(self, request: Request) -> Response:
+        reply = await self._commit_change(request, self.settings)
+        limits = self.runtime.policy.session
+        self.sessions.set_limits(limits.owner_idle_seconds, limits.owner_absolute_seconds)
+        return reply
+
+    async def devices_begin(self, request: Request) -> Response:
+        return await self._begin_change(request, self.devices, "change")
+
+    async def devices_commit(self, request: Request) -> Response:
+        return await self._commit_change(request, self.devices)
+
+    async def devices_find(self, request: Request) -> Response:
+        """Look for Synology units on the local network, for the Add form. It changes
+        nothing, so it needs the owner's session and no passkey."""
+        _, _, refusal = await self._authorized_json(request)
+        if refusal is not None:
+            return refusal
+        if self.devices is None:
+            return JSONResponse({"ok": False, "message": "Settings are not available."}, 404)
+        throttle = f"find:{self._client_address(request)}"
+        if not self.begin_limiter.allow(throttle):
+            return JSONResponse({"ok": False, "message": "Too many requests."}, 429)
+        self.begin_limiter.record(throttle)
+        try:
+            found = await asyncio.to_thread(self.devices.find)
+        except SettingsError as error:
+            return JSONResponse({"ok": False, "message": str(error)}, 409)
+        return JSONResponse({"ok": True, "found": found})
+
+    async def _begin_change(
+        self, request: Request, service: Union[SettingsService, DeviceService, None], key: str
+    ) -> Response:
         """Check a proposed change and, if it changes something, start the passkey
         confirmation for exactly that change. Nothing is written here."""
         _, data, refusal = await self._authorized_json(request)
         if refusal is not None:
             return refusal
-        if self.settings is None:
+        if service is None:
             return JSONResponse({"ok": False, "message": "Settings are not available."}, 404)
         throttle = f"settings:{self._client_address(request)}"
         if not self.begin_limiter.allow(throttle):
             return JSONResponse({"ok": False, "message": "Too many requests."}, 429)
         self.begin_limiter.record(throttle)
         try:
-            prepared = self.settings.prepare(data.get("proposal"))
+            # In a thread: trying a new device's address can take some seconds.
+            prepared = await asyncio.to_thread(service.prepare, data.get(key))
         except SettingsError as error:
             return JSONResponse({"ok": False, "message": str(error)}, 400)
         if not prepared.digest:
@@ -1418,7 +1696,9 @@ class PrivateLoginApp:
             {"ok": True, "changes": prepared.changes, "state": state, "options": options}
         )
 
-    async def settings_commit(self, request: Request) -> Response:
+    async def _commit_change(
+        self, request: Request, service: Union[SettingsService, DeviceService, None]
+    ) -> Response:
         """Apply the change the passkey just confirmed.
 
         A confirmation that fails counts against the same per-address limit as a failed
@@ -1427,7 +1707,7 @@ class PrivateLoginApp:
         _, data, refusal = await self._authorized_json(request)
         if refusal is not None:
             return refusal
-        if self.settings is None:
+        if service is None:
             return JSONResponse({"ok": False, "message": "Settings are not available."}, 404)
         address = self._client_address(request)
         if not self.auth_limiter.allow(address):
@@ -1442,11 +1722,9 @@ class PrivateLoginApp:
             self.auth_limiter.record(address)
             return JSONResponse({"ok": False, "message": "That passkey was not accepted."}, 401)
         try:
-            changes = self.settings.commit(digest)
+            changes = await asyncio.to_thread(service.commit, digest)
         except SettingsError as error:
             return JSONResponse({"ok": False, "message": str(error)}, 409)
-        limits = self.runtime.policy.session
-        self.sessions.set_limits(limits.owner_idle_seconds, limits.owner_absolute_seconds)
         logger.info("The owner changed the broker's settings (%d change(s))", len(changes))
         return JSONResponse({"ok": True, "changes": changes})
 
@@ -1635,6 +1913,9 @@ class PrivateLoginApp:
     async def settings_js(self, request: Request) -> Response:
         return Response(_SETTINGS_JS, media_type="text/javascript")
 
+    async def devices_js(self, request: Request) -> Response:
+        return Response(_DEVICES_JS, media_type="text/javascript")
+
     async def passkeys_js(self, request: Request) -> Response:
         return Response(_PASSKEYS_JS, media_type="text/javascript")
 
@@ -1664,6 +1945,9 @@ class PrivateLoginApp:
                 Route("/settings", self.settings_fallback, methods=post),
                 Route("/api/settings/begin", self.settings_begin, methods=post),
                 Route("/api/settings/commit", self.settings_commit, methods=post),
+                Route("/api/devices/find", self.devices_find, methods=post),
+                Route("/api/devices/begin", self.devices_begin, methods=post),
+                Route("/api/devices/commit", self.devices_commit, methods=post),
                 Route("/api/passkeys/begin", self.passkeys_begin, methods=post),
                 Route("/api/passkeys/confirm", self.passkeys_confirm, methods=post),
                 Route("/api/passkeys/finish", self.passkeys_finish, methods=post),
@@ -1678,6 +1962,7 @@ class PrivateLoginApp:
                 Route("/static/log.js", self.log_js, methods=["GET"]),
                 Route("/static/login_all.js", self.login_all_js, methods=["GET"]),
                 Route("/static/settings.js", self.settings_js, methods=["GET"]),
+                Route("/static/devices.js", self.devices_js, methods=["GET"]),
                 Route("/static/passkeys.js", self.passkeys_js, methods=["GET"]),
                 Route("/healthz", self.healthz, methods=["GET"]),
             ],

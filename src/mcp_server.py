@@ -34,6 +34,7 @@ from container import SynologyContainer
 from downloadstation import SynologyDownloadStation
 from filestation import SynologyFileStation
 from health import SynologyHealth
+from nas_names import nas_labels, resolve_nas
 from nfs import SynologyNFS
 from usermanagement import SynologyUserManager
 from utils.redact import redact
@@ -322,7 +323,7 @@ class SynologyMCPServer:
             # configuration, not from a login.
             self.nas_name_map = {
                 name: cfg["base_url"]
-                for name, cfg in config.nas_configs.items()
+                for name, cfg in dict(config.nas_configs).items()
                 if self._nas_allowed(name)
             }
         # Single source of truth for tool dispatch — see _build_tool_registry.
@@ -499,7 +500,7 @@ class SynologyMCPServer:
         client = SynologyAPIClient(
             base_url,
             session_id,
-            verify_ssl=config.verify_ssl,
+            verify_ssl=config.verify_for(base_url),
             syno_token=self.syno_tokens.get(base_url),
         )
         try:
@@ -581,7 +582,7 @@ class SynologyMCPServer:
             self.filestation_instances[base_url] = SynologyFileStation(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
                 max_file_content_size=config.max_file_content_size,
                 folder_guard=self._folder_guard(base_url),
@@ -598,7 +599,7 @@ class SynologyMCPServer:
             self.downloadstation_instances[base_url] = SynologyDownloadStation(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
                 folder_guard=self._folder_guard(base_url),
             )
@@ -614,7 +615,7 @@ class SynologyMCPServer:
             self.health_instances[base_url] = SynologyHealth(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -629,7 +630,7 @@ class SynologyMCPServer:
             self.container_instances[base_url] = SynologyContainer(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -644,7 +645,7 @@ class SynologyMCPServer:
             self.nfs_instances[base_url] = SynologyNFS(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -659,7 +660,7 @@ class SynologyMCPServer:
             self.usermgr_instances[base_url] = SynologyUserManager(
                 base_url,
                 session_id,
-                verify_ssl=config.verify_ssl,
+                verify_ssl=config.verify_for(base_url),
                 syno_token=self.syno_tokens.get(base_url),
             )
 
@@ -698,7 +699,7 @@ class SynologyMCPServer:
 
                 if base_url not in self.auth_instances:
                     self.auth_instances[base_url] = SynologyAuth(
-                        base_url, verify_ssl=config.verify_ssl
+                        base_url, verify_ssl=config.verify_for(base_url)
                     )
 
                 auth = self.auth_instances[base_url]
@@ -1115,17 +1116,22 @@ class SynologyMCPServer:
 
         Accepts either:
           - base_url: a full URL like https://10.0.0.51:5001
-          - nas_name: a key from settings.json like 'nas1', 'nas2'
+          - nas_name: a name from synology_list_nas like 'DS923+', or a key from
+            settings.json like 'nas1'
         Falls back to the first connected NAS if neither is provided.
         """
         # Try nas_name first
         nas_name = arguments.get("nas_name")
         if nas_name:
-            base_url = self.nas_name_map.get(nas_name)
+            # What it is called now ("DS923+") or its id in settings.json ("nas1").
+            known = self.nas_name_map
+            alias = nas_name if nas_name in known else resolve_nas(config.nas_configs, nas_name)
+            base_url = known.get(alias) if alias else None
             if base_url:
                 return base_url
+            labels = nas_labels(config.nas_configs)
             raise Exception(
-                f"NAS '{nas_name}' not found. Available: {list(self.nas_name_map.keys())}"
+                f"NAS '{nas_name}' not found. Available: {[labels.get(n, n) for n in known]}"
             )
 
         # Try explicit base_url
@@ -1136,7 +1142,7 @@ class SynologyMCPServer:
                 # host still names the same NAS, and use the configured
                 # spelling from here on (sessions are keyed by it).
                 wanted = self._normalise_url(base_url)
-                for name, cfg in config.nas_configs.items():
+                for name, cfg in dict(config.nas_configs).items():
                     if self._nas_allowed(name) and self._normalise_url(cfg["base_url"]) == wanted:
                         return cfg["base_url"]
                 raise AuthorizationDenied(
@@ -1244,7 +1250,9 @@ class SynologyMCPServer:
 
         # Create or get auth instance
         if base_url not in self.auth_instances:
-            self.auth_instances[base_url] = SynologyAuth(base_url, verify_ssl=config.verify_ssl)
+            self.auth_instances[base_url] = SynologyAuth(
+                base_url, verify_ssl=config.verify_for(base_url)
+            )
 
         auth = self.auth_instances[base_url]
         auth.on_relogin = self._resync_session_after_relogin
@@ -1370,8 +1378,10 @@ class SynologyMCPServer:
 
         # Show configuration status
         nas_names = [n for n in config.get_nas_names() if self._nas_allowed(n)]
+        labels = nas_labels(config.nas_configs)
         if nas_names:
-            status_info.append(f"✓ Configured NAS units: {', '.join(nas_names)}")
+            shown = ", ".join(labels[n] for n in nas_names)
+            status_info.append(f"✓ Configured NAS units: {shown}")
         elif config.has_synology_credentials():
             status_info.append(f"✓ Configuration: {config.synology_url}")
         else:
@@ -1383,7 +1393,7 @@ class SynologyMCPServer:
         # Show active sessions with NAS names
         if self.sessions:
             # Build reverse map: base_url -> nas_name
-            url_to_name = {v: k for k, v in self.nas_name_map.items()}
+            url_to_name = {v: labels.get(k, k) for k, v in self.nas_name_map.items()}
             status_info.append(f"\nActive sessions ({len(self.sessions)}):")
             for base_url in self.sessions:
                 name = url_to_name.get(base_url, "?")
@@ -1413,6 +1423,7 @@ class SynologyMCPServer:
 
         # Get NAS names from config
         nas_names = [n for n in config.get_nas_names() if self._nas_allowed(n)]
+        labels = nas_labels(config.nas_configs)
 
         if not nas_names:
             # Fall back to .env if no settings.json
@@ -1448,7 +1459,7 @@ class SynologyMCPServer:
                 connected = url in self.sessions
 
                 nas_info = {
-                    "nas_name": nas_name,
+                    "nas_name": labels[nas_name],
                     "base_url": url,
                     "username": username,
                     "connected": connected,
@@ -1988,7 +1999,7 @@ class SynologyMCPServer:
         target = {
             "nas_name": {
                 "type": "string",
-                "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
             },
             "base_url": {
                 "type": "string",
@@ -2329,7 +2340,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2347,7 +2358,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2369,7 +2380,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2391,7 +2402,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2417,7 +2428,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2436,7 +2447,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2462,7 +2473,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2492,7 +2503,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2522,7 +2533,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2552,7 +2563,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2575,7 +2586,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2593,7 +2604,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2619,7 +2630,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2650,7 +2661,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2673,7 +2684,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2696,7 +2707,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2723,7 +2734,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2741,7 +2752,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2766,7 +2777,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2784,7 +2795,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2802,7 +2813,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2820,7 +2831,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2842,7 +2853,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2860,7 +2871,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2878,7 +2889,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2896,7 +2907,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2914,7 +2925,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2932,7 +2943,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2970,7 +2981,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -2995,7 +3006,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3013,7 +3024,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3039,7 +3050,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3057,7 +3068,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3098,7 +3109,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3139,7 +3150,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3157,7 +3168,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3176,7 +3187,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3212,7 +3223,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3243,7 +3254,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3262,7 +3273,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3280,7 +3291,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3299,7 +3310,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3323,7 +3334,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3350,7 +3361,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",
@@ -3372,7 +3383,7 @@ class SynologyMCPServer:
                     "properties": {
                         "nas_name": {
                             "type": "string",
-                            "description": "NAS identifier from settings.json (e.g. 'nas1', 'nas2')",
+                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
                         },
                         "base_url": {
                             "type": "string",

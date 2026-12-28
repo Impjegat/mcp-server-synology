@@ -17,6 +17,7 @@ from auth import register_secret_source
 from broker.bridge import SessionBridge, SessionView
 from broker.policy import ClientPolicy, Policy
 from broker.sessions import LoginAttempt, SessionManager, SessionRecord
+from nas_names import nas_labels
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +28,12 @@ RemoteLogout = Callable[[str, str, Optional[str]], bool]
 _LOGOUT_WAIT_SECONDS = 10.0
 
 
-def _default_remote_logout(verify_ssl: Any) -> RemoteLogout:
+def _default_remote_logout(verify_for: Callable[[str], Any]) -> RemoteLogout:
     def logout(base_url: str, session_id: str, syno_token: Optional[str]) -> bool:
         from auth.synology_auth import SynologyAuth
 
-        result = SynologyAuth(base_url, verify_ssl=verify_ssl, manual_mode=True).logout(session_id)
+        auth = SynologyAuth(base_url, verify_ssl=verify_for(base_url), manual_mode=True)
+        result = auth.logout(session_id)
         return bool(result.get("success"))
 
     return logout
@@ -45,7 +47,10 @@ class _ClientBridge:
         self._client = client
 
     def _alias(self, base_url: str) -> Optional[str]:
-        for alias in self._client.nas:
+        # Both the client as it was when this was made and as it is now: a call still
+        # running after the owner chose another NAS gets no session, and asks for none.
+        now = self._runtime.policy.clients.get(self._client.name)
+        for alias in self._client.nas & (now.nas if now else frozenset()):
             cfg = self._runtime._nas_configs.get(alias)
             if cfg and cfg["base_url"] == base_url:
                 return alias
@@ -99,7 +104,10 @@ class BrokerRuntime:
         self._set_restricted_mode = restricted_mode_setter
         self.sessions = sessions
         self._nas_configs = nas_configs
-        self._remote_logout = remote_logout or _default_remote_logout(verify_ssl)
+        self._remote_logout = remote_logout or _default_remote_logout(self._verify_for)
+        self._verify_ssl = verify_ssl
+        # How to verify an address a NAS used to have, for the logouts still to be made there.
+        self._former: Dict[str, Any] = {}
         self._executor_factory = executor_factory
         self._executors: Dict[str, Any] = {}
         self._lock = threading.Lock()
@@ -116,15 +124,38 @@ class BrokerRuntime:
         Each client's executor is made again on its next call, so its tools and
         folders (and the folder answers it had remembered) are the new ones at once;
         a call already running finishes under the old. Session lifetimes change for
-        sessions already open too. NAS sessions are kept: they are not an
-        authorization, which is judged on every call. Client tokens and their grants
+        sessions already open too. NAS sessions are kept, because they are not an
+        authorization, which is judged on every call, except on a NAS that a client no
+        longer has (the owner chose another one): those end. Client tokens and their grants
         are the verifier's and are not touched: this changes neither."""
         with self._lock:
+            before = self.policy
             self.policy = policy
             self._executors.clear()
+        for name, client in before.clients.items():
+            after = policy.clients.get(name)
+            for nas in client.nas - (after.nas if after else frozenset()):
+                self.revoke(name, nas)
         self.sessions.set_policy(policy.session)
         if policy.restricted_mode is not None and self._set_restricted_mode is not None:
             self._set_restricted_mode(policy.restricted_mode)
+
+    def nas_changed(self, nas: str, before: Mapping[str, Any]) -> None:
+        """The owner changed where the NAS `nas` is, or the account used there. Every
+        session on it ends (at its old address) and every sign-in under way is
+        withdrawn, so nothing made for the old one is used on the new one. Called after
+        the configuration was changed; `before` is what it was."""
+        self._former[before["base_url"]] = before.get("verify_ssl", self._verify_ssl)
+        with self._lock:
+            self._executors.clear()
+        for name in self.policy.clients:
+            self.revoke(name, nas)
+
+    def _verify_for(self, base_url: str) -> Any:
+        for cfg in list(self._nas_configs.values()):
+            if cfg["base_url"] == base_url:
+                return cfg.get("verify_ssl", self._verify_ssl)
+        return self._former.get(base_url, self._verify_ssl)
 
     # -- executors ---------------------------------------------------------
 
@@ -165,6 +196,13 @@ class BrokerRuntime:
             return self._nas_configs[nas]
         except KeyError:
             raise ValueError(f"No NAS named {nas!r} is configured") from None
+
+    def nas_labels(self) -> Dict[str, str]:
+        """What each NAS is called where a person reads it, by id."""
+        return nas_labels(self._nas_configs, unnamed="Synology NAS")
+
+    def nas_label(self, nas: str) -> str:
+        return self.nas_labels().get(nas, nas)
 
     # -- sessions ----------------------------------------------------------
 
@@ -254,7 +292,9 @@ class BrokerRuntime:
             return bool(self._remote_logout(record.base_url, record.session_id, record.syno_token))
         except Exception:
             # Never log the exception: it may carry the session id.
-            logger.warning("Logging a session out on the NAS failed (%s)", record.nas)
+            logger.warning(
+                "Logging a session out on the NAS failed (%s)", self.nas_label(record.nas)
+            )
             return False
 
     def _logout_in_background(self, record: SessionRecord) -> None:

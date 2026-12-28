@@ -365,6 +365,7 @@ _MODULES_THAT_CALL_THE_NAS = {
     "utils/synology_api.py",
     "filestation/synology_filestation.py",
     "downloadstation/synology_downloadstation.py",
+    "private_auth/devices.py",
 }
 
 
