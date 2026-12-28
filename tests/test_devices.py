@@ -11,6 +11,7 @@ import json
 import re
 import ssl
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx2
@@ -24,8 +25,10 @@ from urllib3.connectionpool import HTTPConnectionPool
 
 import config as config_module
 from auth.synology_auth import SynologyAuth
+from broker.errors import AuthorizationDenied
 from broker.policy import DEFAULT_TOOLS, DELETE_TOOLS, WRITE_TOOLS, PolicyError, parse_policy
 from broker.policy_store import PolicyStore
+from mcp_server import _running_tool
 from private_auth.app import create_private_app
 from private_auth.devices import DeviceService, Probe, probe
 from private_auth.login import LoginService
@@ -285,6 +288,24 @@ class TestSeveralInUse:
             assert not allowed.is_error, allowed.content[0].text
         assert ran == ["https://nas1.example.test:5001"] * 2
 
+    def test_a_call_whose_tool_is_not_known_gets_no_address(self, both):
+        both.broker.sign_in("alice", "nas1", session_id="S1")
+        executor = both.runtime.executor_for("alice")
+        executor._refresh_sessions()
+        named = {"nas_name": "nas1"}
+        assert executor._find_base_url(named) == "https://nas1.example.test:5001"
+        with pytest.raises(AuthorizationDenied, match="not permitted"):
+            executor._get_base_url(named)
+        # A bare thread does not inherit the running tool: it is refused, not let through.
+        running = _running_tool.set("list_directory")
+        try:
+            assert executor._get_base_url(named) == "https://nas1.example.test:5001"
+            with ThreadPoolExecutor(1) as pool:
+                with pytest.raises(AuthorizationDenied, match="not permitted"):
+                    pool.submit(executor._get_base_url, named).result(5)
+        finally:
+            _running_tool.reset(running)
+
     @pytest.mark.asyncio
     async def test_with_both_signed_in_a_call_must_say_which(self, both):
         both.broker.sign_in("alice", "nas1", session_id="S1")
@@ -366,7 +387,7 @@ class TestChanging:
         assert world.probed == [("10.0.0.9", 5001, True)]
         assert "model" not in world.on_disk()["nas1"]
         executor = world.runtime.executor_for("alice")
-        assert executor._get_base_url({"nas_name": "nas1"}) == "https://10.0.0.9:5001"
+        assert executor._find_base_url({"nas_name": "nas1"}) == "https://10.0.0.9:5001"
 
     def test_a_logout_at_the_old_address_uses_the_certificate_it_had(self, world):
         world.answer = Probe("untrusted", PRINT)

@@ -1135,11 +1135,13 @@ class SynologyMCPServer:
         gets its address here."""
         base_url = self._find_base_url(arguments)
         tool = _running_tool.get()
-        if self._tools_by_nas is not None and tool is not None:
+        if self._tools_by_nas is not None:
+            # An unknown tool (a call that did not come through `_run_tool`, or a thread
+            # that was not given its context) is in nobody's list, so it is refused.
             alias = next((n for n, u in self.nas_name_map.items() if u == base_url), None)
             if alias is None or tool not in self._tools_by_nas.get(alias, ()):
                 raise AuthorizationDenied(
-                    f"{AUTHORIZATION_DENIED}: tool '{tool}' is not permitted for this client "
+                    f"{AUTHORIZATION_DENIED}: tool '{tool or 'unknown'}' is not permitted for this client "
                     "on that NAS."
                 )
         return base_url

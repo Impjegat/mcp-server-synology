@@ -442,7 +442,7 @@ def parse_policy(
     # Every NAS a client lists is in use now, so it says nothing any more.
     _expect(
         data.get("active_nas") is None or isinstance(data["active_nas"], str),
-        "active_nas: must be the key of a configured NAS",
+        "active_nas: must be text (it is no longer used and can be removed)",
     )
 
     deny_paths = tuple(_string_list("deny_paths", data.get("deny_paths", [])))

@@ -225,15 +225,15 @@ class TestWhatIsShown:
         assert [entry["nas_name"] for entry in listed] == ["DS923+"]
         assert "DS923+" in (await executor._handle_status({}))[0].text
         url = broker.nas_configs["nas1"]["base_url"]
-        assert executor._get_base_url({"nas_name": "DS923+"}) == url
-        assert executor._get_base_url({"nas_name": "nas1"}) == url
+        assert executor._find_base_url({"nas_name": "DS923+"}) == url
+        assert executor._find_base_url({"nas_name": "nas1"}) == url
 
     @pytest.mark.asyncio
     async def test_a_name_reaches_no_nas_the_client_may_not_use(self, broker):
         broker.nas_configs["nas2"]["model"] = "DS220+"
         executor = broker.runtime.executor_for("alice")
         with pytest.raises(Exception, match="not found") as refused:
-            executor._get_base_url({"nas_name": "DS220+"})
+            executor._find_base_url({"nas_name": "DS220+"})
         assert "Available: ['DS923+']" in str(refused.value)
 
 
