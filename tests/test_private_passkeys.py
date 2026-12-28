@@ -637,3 +637,5 @@ ROUTES_AT_LEVEL[8] = _LEVEL_1_ROUTES | {
 }
 # Level 9 (a self-signed certificate at an IP address) added none.
 ROUTES_AT_LEVEL[9] = ROUTES_AT_LEVEL[8]
+# Level 10: tabs, the sign-in window with an account per client, access per folder.
+ROUTES_AT_LEVEL[10] = ROUTES_AT_LEVEL[9] | {"GET /static/account.js"}

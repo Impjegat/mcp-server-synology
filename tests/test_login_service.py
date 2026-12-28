@@ -116,13 +116,33 @@ class TestSuccess:
 
 class TestTheAccount:
     @pytest.mark.asyncio
-    async def test_the_configured_account_is_used_whatever_is_submitted(self, broker):
+    async def test_the_account_the_owner_chose_is_used_and_else_the_one_on_offer(self, broker):
         service, runner = _service(broker, OK)
-        await service.attempt(_pending(broker), password=PASSWORD, username="admin")
-        assert runner.requests[0]["username"] == "reader"
+        await service.attempt(_pending(broker), password=PASSWORD, username="AI-Codex")
+        await service.attempt(_pending(broker), password=PASSWORD)
+        assert [r["username"] for r in runner.requests] == ["AI-Codex", "reader"]
 
     @pytest.mark.asyncio
-    async def test_an_account_typed_by_the_owner_is_used_only_when_none_is_configured(self, broker):
+    async def test_each_clients_account_is_remembered_once_it_worked(self, broker):
+        kept = []
+        for reply in (OK, {"ok": False, "code": "400"}):
+            service = LoginService(
+                broker.runtime,
+                runner=Runner(reply),
+                save_account=lambda *a: kept.append(a),
+            )
+            await service.attempt(_pending(broker), password=PASSWORD, username=" AI-Codex ")
+        assert kept == [("nas1", "alice", "AI-Codex")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["a\nb", "a\x00", "x" * 257])
+    async def test_what_cannot_be_an_account_is_refused_and_not_sent(self, broker, name):
+        service, runner = _service(broker, OK)
+        outcome = await service.attempt(_pending(broker), password=PASSWORD, username=name)
+        assert outcome.code == "invalid_request" and runner.requests == []
+
+    @pytest.mark.asyncio
+    async def test_an_account_typed_by_the_owner_is_used_when_none_is_configured(self, broker):
         broker.nas_configs["nas1"]["username"] = ""
         service, runner = _service(broker, OK)
         await service.attempt(_pending(broker), password=PASSWORD, username="  typed  ")
@@ -137,11 +157,15 @@ class TestTheAccount:
         assert outcome.code == "username_required"
         assert runner.requests == []
 
-    def test_the_configured_account_is_reported_for_display(self, broker):
+    def test_the_account_on_offer_is_the_clients_own_and_else_the_configured_one(self, broker):
         service, _ = _service(broker, OK)
-        assert service.account_for("nas1") == "reader"
+        assert service.account_for("alice", "nas1") == "reader"
+        broker.nas_configs["nas1"]["accounts"] = {"alice": "AI"}
+        assert service.account_for("alice", "nas1") == "AI"
+        assert service.account_for("bob", "nas1") == "reader"
+        assert service.accounts_on("nas1") == ["AI", "reader"]
         broker.nas_configs["nas2"]["username"] = ""
-        assert service.account_for("nas2") == ""
+        assert service.account_for("alice", "nas2") == "" and service.accounts_on("nas2") == []
 
 
 class TestThePendingRequest:
@@ -536,7 +560,7 @@ class TestNasConfigAccessor:
     def test_the_login_service_reports_an_unknown_nas_clearly_too(self, broker):
         service, _ = _service(broker, OK)
         with pytest.raises(ValueError, match="nas9"):
-            service.account_for("nas9")
+            service.account_for("alice", "nas9")
 
     def test_the_login_service_no_longer_reaches_into_a_private_attribute(self):
         import inspect

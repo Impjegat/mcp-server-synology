@@ -550,18 +550,20 @@ class TestStartingASignIn:
 
 class TestTheLoginPage:
     @pytest.mark.asyncio
-    async def test_it_says_which_nas_which_account_which_client_and_what_access(self, private):
+    async def test_it_says_which_device_which_client_and_which_folders_and_offers_its_account(
+        self, private
+    ):
         async with private.client() as http:
             await sign_in(http)
             location, _ = await start_pending(http, "alice", "nas1")
             page = (await http.get(location)).text
 
         facts = dict(re.findall(r"<dt>([^<]+)</dt><dd>([^<]*)</dd>", page))
-        assert facts["NAS"] == "Synology NAS (nas1.example.test)"
-        assert facts["Account"] == "reader"
-        assert facts["Requested by"] == "alice"
-        assert facts["Folders it may reach"] == "/docs, /photos/2026"
-        assert facts["Tools it may use"].isdigit()
+        assert facts["Device"] == "Synology (nas1.example.test)"
+        assert facts["Client"] == "alice"
+        assert 'title="/photos/2026\nRead only"' in page and "<span>2026</span>" in page
+        assert '<option value="reader" selected>reader</option>' in page
+        assert '<option value="">Another account...</option>' in page
 
     @pytest.mark.asyncio
     async def test_the_password_field_is_a_password_field_a_manager_can_fill(self, private):
@@ -575,7 +577,6 @@ class TestTheLoginPage:
             page,
         )
         assert 'autocomplete="one-time-code"' in page
-        assert 'name="username"' not in page  # the account is the configured one
 
     @pytest.mark.asyncio
     async def test_when_no_account_is_configured_the_owner_types_it(self, private):
@@ -584,7 +585,10 @@ class TestTheLoginPage:
             await sign_in(http)
             location, _ = await start_pending(http)
             page = (await http.get(location)).text
-        assert 'name="username"' in page and "not set; you will type it" in page
+        assert 'name="username"' in page
+        assert re.search(
+            r'<select [^>]*><option value="">Another account...</option></select>', page
+        )
 
     @pytest.mark.asyncio
     async def test_what_comes_from_configuration_is_escaped(self, private):
@@ -648,18 +652,32 @@ class TestSubmittingTheLogin:
         assert result.is_error is False
 
     @pytest.mark.asyncio
-    async def test_the_worker_gets_the_typed_secrets_and_the_configured_account(self, private):
+    async def test_the_worker_gets_the_typed_secrets_and_the_chosen_account(self, private):
         async with private.client() as http:
             await sign_in(http)
             location, token = await start_pending(http)
-            await self._submit(http, location, token, password=PASSWORD, otp=OTP, username="admin")
+            await self._submit(
+                http, location, token, password=PASSWORD, otp=OTP, account="reader", username=""
+            )
+            location, token = await start_pending(http)
+            await self._submit(
+                http, location, token, password=PASSWORD, account="", username="AI-Codex"
+            )
 
-        (request,) = private.runner.requests
-        assert (request["password"], request["otp"], request["username"]) == (
-            PASSWORD,
-            OTP,
-            "reader",
-        )
+        first, second = private.runner.requests
+        assert (first["password"], first["otp"], first["username"]) == (PASSWORD, OTP, "reader")
+        assert (second["otp"], second["username"]) == (None, "AI-Codex")
+
+    @pytest.mark.asyncio
+    async def test_another_account_with_no_name_is_asked_for_and_nothing_is_sent(self, private):
+        async with private.client() as http:
+            await sign_in(http)
+            location, token = await start_pending(http)
+            page = await self._submit(
+                http, location, token, password=PASSWORD, account="", username=" "
+            )
+        assert "Enter the NAS account name." in page.text and PASSWORD not in page.text
+        assert private.runner.requests == []
 
     @pytest.mark.asyncio
     async def test_a_wrong_password_shows_a_message_and_does_not_echo_anything(self, broker):
@@ -673,7 +691,7 @@ class TestSubmittingTheLogin:
         assert "did not accept that account or password" in response.text
         assert PASSWORD not in text_of(response) and OTP not in text_of(response)
         assert "value=" not in re.sub(
-            r'name="csrf" value="[^"]+"', "", response.text
+            r'name="csrf" value="[^"]+"|<option value="[^"]*"', "", response.text
         )  # fields come back empty
         assert broker.sessions.pending("alice", "nas1") is not None  # the owner may try again
 

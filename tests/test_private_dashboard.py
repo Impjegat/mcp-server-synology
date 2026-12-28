@@ -245,7 +245,7 @@ class TestDashboardAdditions:
             page = (await http.get("/")).text
 
         assert page.count('class="pair"') == 3 and " checked" not in page
-        assert '<button id="go" type="submit" class="primary" disabled>Sign in</button>' in page
+        assert '<button id="go" type="button" class="primary" disabled>Sign in</button>' in page
         assert '<button id="drop" type="button" disabled>Disconnect</button>' in page
         assert 'class="all"' in page and "Disconnect all" not in page
 
@@ -320,7 +320,9 @@ class TestSignInAllPage:
             await sign_in(http)
             page = (await http.get("/")).text
 
-        assert "/docs, /photos/2026" in page  # alice's folders
+        # alice's folders, by name; the whole location is in what hovering shows
+        assert "<span>docs</span>" in page and "<span>2026</span>" in page
+        assert 'title="/photos/2026\nRead only"' in page
         assert page.count('class="pair"') == 3
         assert 'data-client="bob" data-nas="nas2" data-state="connected"' in page
         assert " checked" not in page  # the owner chooses; nothing is ticked for them

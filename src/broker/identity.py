@@ -1,8 +1,9 @@
 # src/broker/identity.py - Learning what a NAS is from the NAS itself.
 #
 # Just after a private sign-in, the new session is used for two reads: the model
-# ("DS923+") and the NAS's own name. They become what the NAS is called on the
-# private page and to the AI clients (see nas_names.py) and are kept in settings.json.
+# ("DS923+") and the NAS's own name. They are kept in settings.json, and tell two NAS
+# units with one name apart (see nas_names.py). What a NAS is called is the owner's to
+# say: one with no name yet is called "Synology" and not by its model.
 # It is a convenience, never a condition: it runs in the background, a sign-in has
 # already succeeded when it starts, and any failure leaves the name as it was.
 
@@ -10,7 +11,7 @@ import logging
 import threading
 from typing import Any, Callable, Dict, MutableMapping, Optional
 
-from nas_names import clean_name
+from nas_names import UNNAMED, clean_name
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,8 @@ class IdentityLearner:
         changed = {name: value for name, value in found.items() if cfg.get(name) != value}
         if not changed:
             return
+        if not clean_name(cfg.get("name")) and not clean_name(cfg.get("model")):
+            changed["name"] = UNNAMED
         cfg.update(changed)
         if not self._save(nas, changed):
             logger.warning("The NAS's model could not be saved, so it is kept until the next start")

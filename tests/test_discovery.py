@@ -101,7 +101,7 @@ def test_a_search_asks_and_collects(monkeypatch):
 
 class TestOnThePage:
     def test_one_already_listed_is_marked_and_nothing_is_changed(self, world: World):
-        world.do(action="edit", nas="nas1", host="10.0.0.5", port=5001, username="reader", name="")
+        world.do(action="edit", nas="nas1", host="10.0.0.5", port=5001, name="DS923+")
         before = world.settings_file.read_text()
         world.service._find = lambda: [
             Found("10.0.0.5", 5001, "DS923+", "Office"),
@@ -109,7 +109,7 @@ class TestOnThePage:
         ]
         assert world.service.find() == [
             {"host": "10.0.0.5", "port": 5001, "label": "DS923+ (Office)", "listed": True},
-            {"host": "10.0.0.6", "port": 5001, "label": "Synology NAS", "listed": False},
+            {"host": "10.0.0.6", "port": 5001, "label": "Synology", "listed": False},
         ]
         assert world.settings_file.read_text() == before
 

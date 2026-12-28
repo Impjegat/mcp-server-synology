@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Opti
 
 from mcp.server.auth.provider import AccessToken
 
-from broker.file_policy import FolderPolicy
+from broker.file_policy import DELETE, FULL_ACCESS, WRITE, FolderPolicy
 
 
 class PolicyError(ValueError):
@@ -97,7 +97,7 @@ DEFAULT_TOOLS: FrozenSet[str] = frozenset(
 # password, and these two would let a client change what the broker holds.
 NEVER_TOOLS: FrozenSet[str] = frozenset({"synology_login"})
 
-# What the private page's "write access" switches grant. File changes only: every
+# What a folder's "write" and "delete" on the private page grant. File changes only: every
 # one of these goes through the same folder checks as reading, so it reaches only
 # the client's folders. Deleting is its own switch because it cannot be undone.
 # Containers, downloads, sharing and accounts are a different trust tier and are
@@ -119,6 +119,7 @@ _SESSION_KEYS = {
     "owner_idle_seconds",
     "owner_absolute_seconds",
 }
+_FOLDER_KEYS = {"path", "write", "delete"}
 _CLIENT_KEYS = {
     "token_sha256",
     "nas",
@@ -168,13 +169,23 @@ class ClientPolicy:
     tools: FrozenSet[str]
     folders: Mapping[str, Tuple[str, ...]] = field(default_factory=dict)
     disconnect: bool = True
+    # Per NAS, the tools it may call there, if not the same as `tools`.
+    tools_by_nas: Mapping[str, FrozenSet[str]] = field(default_factory=dict)
+    # Per NAS and folder, which of WRITE and DELETE is allowed in it.
+    folder_access: Mapping[str, Mapping[str, FrozenSet[str]]] = field(default_factory=dict)
     # When the grant ends, in epoch seconds (UTC). The policy parser always sets
     # it; a grant without one is never honoured (`PolicyTokenVerifier`).
     expires_at: Optional[float] = None
 
-    def allowed_tools(self) -> FrozenSet[str]:
-        """The tools this client may call, including disconnect if allowed."""
-        return self.tools | ({_DISCONNECT_TOOL} if self.disconnect else frozenset())
+    def tools_on(self, nas: str) -> FrozenSet[str]:
+        """The tools this client may call on one of its NAS units."""
+        return self.tools_by_nas.get(nas, self.tools)
+
+    def allowed_tools(self, nas: Optional[str] = None) -> FrozenSet[str]:
+        """The tools this client may call, on `nas` or on any, including disconnect if
+        allowed."""
+        tools = self.tools if nas is None else self.tools_on(nas)
+        return tools | ({_DISCONNECT_TOOL} if self.disconnect else frozenset())
 
     def __repr__(self) -> str:
         return f"ClientPolicy(name={self.name!r})"
@@ -186,17 +197,14 @@ class Policy:
     session: SessionPolicy = SessionPolicy()
     deny_paths: Tuple[str, ...] = ()
     # When set, overrides the broker's restricted mode (`settings.json` or
-    # RESTRICTED_MODE). The private page's write switches set it, so a grant made
+    # RESTRICTED_MODE). A folder's write access given on the private page sets it, so a grant made
     # there takes effect without a second file being edited.
     restricted_mode: Optional[bool] = None
-    # The one NAS the broker is connected to, chosen on the private page. When set, the
-    # clients above already carry only what they may do there; None means every NAS a
-    # client lists.
-    active_nas: Optional[str] = None
 
     def folder_policy_for(self, client: ClientPolicy) -> FolderPolicy:
-        """The folder policy for one client: its roots plus the shared denials."""
-        return FolderPolicy(dict(client.folders), deny=self.deny_paths)
+        """The folder policy for one client: its roots and what it may do in each, plus
+        the shared denials."""
+        return FolderPolicy(dict(client.folders), deny=self.deny_paths, access=client.folder_access)
 
     def grant_warnings(self, now: float) -> List[str]:
         """Start-up notes about grants that have ended or end within two weeks. They
@@ -248,6 +256,70 @@ def _string_list(where: str, value: Any) -> List[str]:
         f"{where}: must be a list of non-empty strings",
     )
     return list(value)
+
+
+def listed_tools(entry: Mapping[str, Any], nas: str) -> FrozenSet[str]:
+    """The tools a client's entry in the policy file lists for one NAS: the ones for that
+    NAS if it has any of its own (`tools_by_nas`), else `tools`, else the default."""
+    by_nas = entry.get("tools_by_nas") or {}
+    return frozenset(by_nas[nas] if nas in by_nas else entry.get("tools", DEFAULT_TOOLS))
+
+
+def folder_access(entry: Mapping[str, Any], nas: str) -> Dict[str, FrozenSet[str]]:
+    """What a client's entry allows in each of its folders on one NAS, by path.
+
+    A folder is an object that says so itself, or just its path, as every folder was
+    before access was kept per folder. Of a plain path the list of tools decides: alone,
+    it allows whatever those tools can do; beside folders that say, only what the listed
+    tools could already change, so one folder's access never spreads to another."""
+    entries = (entry.get("folders") or {}).get(nas, [])
+    plain = FULL_ACCESS
+    if any(isinstance(item, dict) for item in entries):
+        tools = listed_tools(entry, nas)
+        plain = frozenset(
+            ({WRITE} if tools & WRITE_TOOLS else set())
+            | ({DELETE} if tools & DELETE_TOOLS else set())
+        )
+    found: Dict[str, FrozenSet[str]] = {}
+    for item in entries:
+        if isinstance(item, dict):
+            path = item["path"]
+            allowed = frozenset(kind for kind in (WRITE, DELETE) if item.get(kind))
+        else:
+            path, allowed = item, plain
+        found[path] = found.get(path, FULL_ACCESS) & allowed
+    return found
+
+
+def tools_with_folders(entry: Mapping[str, Any], nas: str) -> FrozenSet[str]:
+    """The tools a client's entry gives it on one NAS: the ones listed, and those that
+    change files or delete them if one of its folders says it allows that."""
+    tools = listed_tools(entry, nas)
+    for item in (entry.get("folders") or {}).get(nas, []):
+        if isinstance(item, dict):
+            tools |= WRITE_TOOLS if item.get("write") else frozenset()
+            tools |= DELETE_TOOLS if item.get("delete") else frozenset()
+    return tools
+
+
+def _check_folders(where: str, value: Any) -> None:
+    _expect(isinstance(value, list), f"{where}: must be a list")
+    for item in value:
+        if isinstance(item, dict):
+            _check_keys(where, item, _FOLDER_KEYS)
+            _expect(
+                all(isinstance(item.get(kind, False), bool) for kind in (WRITE, DELETE)),
+                f"{where}: write and delete must be true or false",
+            )
+            _expect(
+                item.get("write", False) or not item.get("delete", False),
+                f"{where}: a folder that allows delete must allow write too",
+            )
+            item = item.get("path")
+        _expect(
+            isinstance(item, str) and item.startswith("/") and item.strip("/") != "",
+            f"{where}: each folder must be a share path such as /docs",
+        )
 
 
 def _tool_set(where: str, value: Any, known_tools: Set[str]) -> FrozenSet[str]:
@@ -366,9 +438,10 @@ def parse_policy(
         "restricted_mode: must be true or false",
     )
 
-    active_nas = data.get("active_nas")
+    # Written by an earlier version, when the broker was connected to one NAS at a time.
+    # Every NAS a client lists is in use now, so it says nothing any more.
     _expect(
-        active_nas is None or (isinstance(active_nas, str) and active_nas in known_nas),
+        data.get("active_nas") is None or isinstance(data["active_nas"], str),
         "active_nas: must be the key of a configured NAS",
     )
 
@@ -402,36 +475,28 @@ def parse_policy(
         for alias in nas:
             _expect(alias in known_nas, f"{where}.nas: '{alias}' is not a configured NAS")
 
-        tools = _tool_set(f"{where}.tools", entry.get("tools", list(DEFAULT_TOOLS)), known_tools)
+        _tool_set(f"{where}.tools", entry.get("tools", list(DEFAULT_TOOLS)), known_tools)
         by_nas_data = entry.get("tools_by_nas", {})
         _expect(isinstance(by_nas_data, dict), f"{where}.tools_by_nas: must be an object")
-        # One set of tools applies at a time, so it must be known which.
-        _expect(
-            not by_nas_data or active_nas is not None,
-            f"{where}.tools_by_nas: needs active_nas, the NAS the broker is connected to",
-        )
-        tools_by_nas: Dict[str, FrozenSet[str]] = {}
         for alias, listed in by_nas_data.items():
             _expect(
                 alias in nas,
                 f"{where}.tools_by_nas: '{alias}' is not one of this client's NAS units",
             )
-            tools_by_nas[alias] = _tool_set(f"{where}.tools_by_nas.{alias}", listed, known_tools)
+            _tool_set(f"{where}.tools_by_nas.{alias}", listed, known_tools)
 
         folders_data = entry.get("folders", {})
         _expect(isinstance(folders_data, dict), f"{where}.folders: must be an object")
-        folders: Dict[str, Tuple[str, ...]] = {}
         for alias, roots in folders_data.items():
             _expect(
                 alias in nas, f"{where}.folders: '{alias}' is not one of this client's NAS units"
             )
-            roots = _string_list(f"{where}.folders.{alias}", roots)
-            for root in roots:
-                _expect(
-                    root.startswith("/") and root.strip("/") != "",
-                    f"{where}.folders.{alias}: each folder must be a share path such as /docs",
-                )
-            folders[alias] = tuple(roots)
+            _check_folders(f"{where}.folders.{alias}", roots)
+        access = {alias: folder_access(entry, alias) for alias in folders_data}
+        # Disconnect has its own switch; it is not part of the tool list.
+        tools_by_nas = {
+            alias: tools_with_folders(entry, alias) - {_DISCONNECT_TOOL} for alias in nas
+        }
 
         disconnect = entry.get("disconnect", True)
         _expect(isinstance(disconnect, bool), f"{where}.disconnect: must be true or false")
@@ -445,19 +510,14 @@ def parse_policy(
             )
         expires_at = _parse_expiry(where, entry["expires"], now)
 
-        if active_nas is not None:
-            # From here on the client is what it may do on the NAS in use: the rest was
-            # checked above and stays in the file for when that NAS is chosen again.
-            nas = [alias for alias in nas if alias == active_nas]
-            tools = tools_by_nas.get(active_nas, tools)
-            folders = {alias: roots for alias, roots in folders.items() if alias == active_nas}
-
         clients[name] = ClientPolicy(
             name=name,
             token_sha256=digest,
             nas=frozenset(nas),
-            tools=tools,
-            folders=folders,
+            tools=frozenset().union(*tools_by_nas.values()),
+            tools_by_nas=tools_by_nas,
+            folders={alias: tuple(roots) for alias, roots in access.items()},
+            folder_access=access,
             disconnect=disconnect,
             expires_at=expires_at,
         )
@@ -467,7 +527,6 @@ def parse_policy(
         session=session,
         deny_paths=deny_paths,
         restricted_mode=restricted_mode,
-        active_nas=active_nas,
     )
     # Building each client's folder policy now rejects an unusable root (such as
     # "/") at startup instead of on the first request.

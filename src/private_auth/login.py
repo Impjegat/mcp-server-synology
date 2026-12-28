@@ -17,11 +17,12 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from broker.errors import RedirectRefused
 from broker.runtime import BrokerRuntime
 from broker.sessions import ATTEMPT_IN_PROGRESS, LoginAttempt, PendingLogin
+from nas_names import clean_account
 from private_auth.security import RateLimiter
 
 Runner = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
@@ -173,11 +174,15 @@ class LoginService:
         limiter: Optional[RateLimiter] = None,
         clock: Callable[[], float] = time.monotonic,
         on_signed_in: Optional[Callable[[str, str, Optional[str]], None]] = None,
+        save_account: Optional[Callable[[str, str, str], Any]] = None,
     ):
         self._runtime = runtime
         # Told of each session that was adopted (NAS, session id, SynoToken), so the
         # NAS's model can be read with it. It must not block or raise.
         self._on_signed_in = on_signed_in
+        # Told which account a client signed in with (NAS, client, account), to offer it
+        # the next time.
+        self._save_account = save_account
         self._deadline = deadline
         self._runner = runner or (lambda payload: run_worker(payload, deadline=deadline))
         # Three wrong answers in five minutes locks that client and NAS for ten:
@@ -188,10 +193,14 @@ class LoginService:
     def _key(pending: PendingLogin) -> str:
         return f"{pending.owner}\x00{pending.nas}"
 
-    def account_for(self, nas: str) -> str:
-        """The account the NAS is signed in as, from the broker's configuration.
-        Empty means it is not configured and the owner types it."""
-        return str(self._runtime.nas_config(nas).get("username") or "")
+    def account_for(self, client: str, nas: str) -> str:
+        """The account to offer for a client's sign-in: the one it used last, else the
+        one configured for the NAS. Empty means the owner types it."""
+        return self._runtime.account_for(client, nas)
+
+    def accounts_on(self, nas: str) -> List[str]:
+        """The accounts known on a NAS, to choose from."""
+        return self._runtime.accounts_on(nas)
 
     def locked_for(self, pending: PendingLogin) -> int:
         """Seconds the owner must wait before trying again; 0 if not locked."""
@@ -205,8 +214,8 @@ class LoginService:
         otp: Optional[str] = None,
         username: Optional[str] = None,
     ) -> LoginOutcome:
-        """Sign in for `pending`. The account is the configured one; only if none
-        is configured is a typed one used. Never raises.
+        """Sign in for `pending`, as the account the owner chose or, if none is given,
+        the one `account_for` offers. Never raises.
 
         The request is claimed for the whole attempt. Whatever the outcome (a wrong
         password, an exception, the handler being cancelled) the claim is released,
@@ -243,9 +252,11 @@ class LoginService:
                 f"Too many attempts. Wait about {minutes} minute(s) before trying again.",
             )
 
-        account = self.account_for(pending.nas) or (username or "").strip()
+        chosen = (username or "").strip()
+        account = clean_account(chosen or self.account_for(pending.owner, pending.nas))
         if not account:
-            return LoginOutcome(False, "username_required", _MESSAGES["username_required"])
+            code = "invalid_request" if chosen else "username_required"
+            return LoginOutcome(False, code, _MESSAGES[code])
 
         cfg = self._runtime.nas_config(pending.nas)
         payload = {
@@ -275,6 +286,8 @@ class LoginService:
                 self._runtime.end_unadopted_session(pending.owner, pending.nas, sid, token)
                 return LoginOutcome(False, "request_withdrawn", _WITHDRAWN)
             self._limiter.reset(self._key(pending))
+            if self._save_account is not None:
+                await asyncio.to_thread(self._save_account, pending.nas, pending.owner, account)
             if self._on_signed_in is not None:
                 self._on_signed_in(pending.nas, sid, token)
             return LoginOutcome(True, "connected", "Connected.")

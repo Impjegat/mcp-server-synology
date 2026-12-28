@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 import requests
 
 from broker.errors import AuthenticationRequired, AuthorizationDenied, RedirectRefused
-from broker.file_policy import FolderGuard
+from broker.file_policy import DELETE, READ, WRITE, FolderGuard
 from utils import nas_tls
 from utils.redact import redact
 from utils.synology_api import (
@@ -737,8 +737,8 @@ class SynologyFileStation:
         formatted_path = self._format_path(path)
 
         # Check for critical paths
-        self._check_critical_path(formatted_path)
-        self._verify_location(formatted_path)
+        self._check_critical_path(formatted_path, WRITE, whole=True)
+        self._verify_location(formatted_path, need=WRITE, whole=True)
 
         # Validate new name
         if not new_name or new_name.strip() == "":
@@ -749,6 +749,7 @@ class SynologyFileStation:
 
         if not new_name:
             raise Exception("Invalid new name")
+        self._check_critical_path(f"{posixpath.dirname(formatted_path)}/{new_name}", WRITE)
 
         # According to official Synology API docs, path and name must be JSON arrays even for single values
         # The parameters should be formatted as: path=["/path"] and name=["name"]
@@ -799,8 +800,8 @@ class SynologyFileStation:
         if not formatted_path or formatted_path == "/":
             raise Exception("Invalid file path")
 
-        self._check_critical_path(formatted_path)
-        self._verify_location(formatted_path)
+        self._check_critical_path(formatted_path, WRITE)
+        self._verify_location(formatted_path, need=WRITE)
 
         # Get directory and filename
         directory = os.path.dirname(formatted_path)
@@ -891,8 +892,8 @@ class SynologyFileStation:
         if not formatted_folder_path:
             raise Exception("Invalid folder path")
 
-        self._check_critical_path(formatted_folder_path)
-        self._verify_location(formatted_folder_path)
+        self._check_critical_path(formatted_folder_path, WRITE)
+        self._verify_location(formatted_folder_path, need=WRITE)
 
         # Validate name
         if not name or name.strip() == "":
@@ -903,6 +904,7 @@ class SynologyFileStation:
 
         if not clean_name:
             raise Exception("Invalid directory name")
+        self._check_critical_path(f"{formatted_folder_path}/{clean_name}", WRITE)
 
         # Use the exact working pattern from the user's request
         data = self._make_request(
@@ -952,8 +954,8 @@ class SynologyFileStation:
             raise Exception("Invalid path - cannot delete root")
 
         self._refuse_share_root(formatted_path, "delete")
-        self._check_critical_path(formatted_path)
-        self._verify_location(formatted_path)
+        self._check_critical_path(formatted_path, DELETE, whole=True)
+        self._verify_location(formatted_path, need=DELETE, whole=True)
 
         deadline = time.monotonic() + _DELETE_LIMIT  # wall-clock, as in search_files
         timed_out = f"Delete operation timed out after {_DELETE_LIMIT} seconds"
@@ -1047,7 +1049,7 @@ class SynologyFileStation:
                 "Name something inside it instead, or manage the share in DSM."
             )
 
-    def _check_critical_path(self, path: str) -> None:
+    def _check_critical_path(self, path: str, need: str = READ, *, whole: bool = False) -> None:
         """Check if path is a critical system path, or inside one — raise if so.
 
         `_CRITICAL_PATHS_EXACT`/`_VOLUME_ROOT_RE` entries block only the
@@ -1061,6 +1063,8 @@ class SynologyFileStation:
 
         Args:
             path: Formatted path to check
+            need: What is about to be done there (`READ`, `WRITE` or `DELETE`)
+            whole: Whether it reaches everything under `path` too
 
         Raises:
             Exception: If path is or is inside a critical system path
@@ -1074,7 +1078,7 @@ class SynologyFileStation:
         # the client's policy lists may be reached. Every path-taking method
         # calls this, so this is where the folder allowlist is enforced.
         if self.folder_guard is not None:
-            self.folder_guard.check(path)
+            self.folder_guard.check(path, need, whole=whole)
 
     def _lookup_real_path(self, formatted_path: str) -> Tuple[bool, Optional[str]]:
         """Ask DSM about `formatted_path`: whether it exists, and, if it does,
@@ -1109,13 +1113,19 @@ class SynologyFileStation:
         return None if guard is None else guard.denied_locations(self._lookup_real_path)
 
     def _verify_location(
-        self, formatted_path: str, denied: Optional[Tuple[str, ...]] = None
+        self,
+        formatted_path: str,
+        denied: Optional[Tuple[str, ...]] = None,
+        *,
+        need: str = READ,
+        whole: bool = False,
     ) -> None:
         """Broker mode: refuse unless `formatted_path` really lies inside an
         allowed root once symbolic links are resolved, and not inside a denied
         folder. For a path that does not exist yet (something about to be created)
         the nearest existing parent is judged instead. A no-op without a folder
-        policy. `denied` is `_denied_locations()` when the caller already has it."""
+        policy. `denied` is `_denied_locations()` when the caller already has it; `need`
+        and `whole` are as for `_check_critical_path`."""
         guard = self.folder_guard
         if guard is None:
             return
@@ -1135,7 +1145,22 @@ class SynologyFileStation:
             self._resolve_real_path,
             self._lookup_real_path,
             denied=denied,
+            need=need,
+            whole=whole,
         )
+
+    def _deletable(self, formatted_path: str) -> bool:
+        """Whether the client's policy lets it delete at this path, by where it really is.
+        False without a folder policy, and when every folder may be deleted from: there is
+        nothing to get around then."""
+        guard = self.folder_guard
+        if guard is None or not guard.limits(DELETE):
+            return False
+        try:
+            self._verify_location(formatted_path, need=DELETE)
+        except AuthorizationDenied:
+            return False
+        return True
 
     def _entry_allowed(
         self, entry: Dict[str, Any], denied: Optional[Tuple[str, ...]] = None
@@ -1281,10 +1306,15 @@ class SynologyFileStation:
         dest = self._format_path(destination_path)
 
         # Check for critical paths
-        self._check_critical_path(source)
-        self._verify_location(source)
-        self._check_critical_path(dest)
-        self._verify_location(dest)
+        self._check_critical_path(dest, WRITE)
+        self._verify_location(dest, need=WRITE)
+        self._check_critical_path(source, WRITE, whole=True)
+        self._verify_location(source, need=WRITE, whole=True)
+        if self._deletable(dest):
+            # Moving something to where it can be deleted takes the right to delete it where
+            # it is, or a move would be a way around a folder that does not allow that.
+            self._check_critical_path(source, DELETE, whole=True)
+            self._verify_location(source, need=DELETE, whole=True)
 
         # Validate paths
         if not source or source == "/":
@@ -1302,11 +1332,11 @@ class SynologyFileStation:
             folder, name = (dest, source_name) if into_folder else posixpath.split(dest)
             if not into_folder:
                 # The folder may lie outside the client's own even when `dest` does not.
-                self._check_critical_path(folder)
+                self._check_critical_path(folder, WRITE)
                 if folder == "/" or self._type_of(folder, deadline) != "directory":
                     raise Exception(f"Destination folder does not exist: {folder}")
             final = f"{folder}/{name}"
-            self._check_critical_path(final)
+            self._check_critical_path(final, WRITE)
             if final == source:
                 raise Exception(f"{source} is already there")
 
@@ -1328,7 +1358,7 @@ class SynologyFileStation:
             # A new folder and a new name. Rename first, so that the move cannot
             # meet a file with the old name in the new folder.
             staged = f"{source_folder}/{name}"
-            self._check_critical_path(staged)
+            self._check_critical_path(staged, WRITE)
             if self._type_of(staged, deadline):
                 raise Exception(
                     f"Cannot move {source} to {final} in one step, because {staged} exists "

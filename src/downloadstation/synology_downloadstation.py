@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from broker.errors import AuthenticationRequired, RedirectRefused, SessionRenewedNotRepeated
-from broker.file_policy import FolderGuard
+from broker.file_policy import READ, WRITE, FolderGuard
 from utils import nas_tls
 from utils.redact import redact
 from utils.synology_api import (
@@ -89,10 +89,11 @@ class SynologyDownloadStation:
         # Default destination preference
         self.preferred_default_destination = "downloads"
 
-    def _check_destination(self, destination: str) -> None:
-        """Broker mode: refuse a destination folder outside the allowed roots."""
+    def _check_destination(self, destination: str, need: str = READ) -> None:
+        """Broker mode: refuse a destination folder outside the allowed roots, or one
+        where `need` (`WRITE` to download into it) is not allowed."""
         if self.folder_guard is not None:
-            self.folder_guard.check("/" + destination.lstrip("/"))
+            self.folder_guard.check("/" + destination.lstrip("/"), need)
 
     def _validate_uri(self, uri: str) -> bool:
         """Validate URI for SSRF protection.
@@ -405,7 +406,7 @@ class SynologyDownloadStation:
         # Get valid destination if not provided
         if not destination:
             destination = self.get_default_destination()
-        self._check_destination(destination)
+        self._check_destination(destination, WRITE)
 
         # ✅ VALIDATE DESTINATION EXISTS BEFORE CREATING TASK
         logger.info(f"Validating destination folder exists: {destination}")

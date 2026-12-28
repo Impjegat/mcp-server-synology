@@ -17,7 +17,7 @@ from auth import register_secret_source
 from broker.bridge import SessionBridge, SessionView
 from broker.policy import ClientPolicy, Policy
 from broker.sessions import LoginAttempt, SessionManager, SessionRecord
-from nas_names import nas_labels
+from nas_names import UNNAMED, nas_labels
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class _ClientBridge:
 
     def _alias(self, base_url: str) -> Optional[str]:
         # Both the client as it was when this was made and as it is now: a call still
-        # running after the owner chose another NAS gets no session, and asks for none.
+        # running after the owner took the NAS away gets no session, and asks for none.
         now = self._runtime.policy.clients.get(self._client.name)
         for alias in self._client.nas & (now.nas if now else frozenset()):
             cfg = self._runtime._nas_configs.get(alias)
@@ -126,7 +126,7 @@ class BrokerRuntime:
         a call already running finishes under the old. Session lifetimes change for
         sessions already open too. NAS sessions are kept, because they are not an
         authorization, which is judged on every call, except on a NAS that a client no
-        longer has (the owner chose another one): those end. Client tokens and their grants
+        longer has (the owner removed it): those end. Client tokens and their grants
         are the verifier's and are not touched: this changes neither."""
         with self._lock:
             before = self.policy
@@ -150,6 +150,11 @@ class BrokerRuntime:
             self._executors.clear()
         for name in self.policy.clients:
             self.revoke(name, nas)
+
+    def nas_removed(self, before: Mapping[str, Any]) -> None:
+        """A NAS is no longer configured; `before` is what it was. Its last logouts may
+        still be on their way, and are to be verified as before."""
+        self._former[before["base_url"]] = before.get("verify_ssl", self._verify_ssl)
 
     def _verify_for(self, base_url: str) -> Any:
         for cfg in list(self._nas_configs.values()):
@@ -176,6 +181,8 @@ class BrokerRuntime:
                     allowed_tools=client.allowed_tools(),
                     folder_policy=self.policy.folder_policy_for(client),
                     session_bridge=_ClientBridge(self, client),
+                    tools_by_nas={nas: client.allowed_tools(nas) for nas in client.nas},
+                    accounts=lambda nas: self.account_for(client_id, nas),
                 )
                 self._executors[client_id] = executor
             return executor
@@ -197,9 +204,21 @@ class BrokerRuntime:
         except KeyError:
             raise ValueError(f"No NAS named {nas!r} is configured") from None
 
+    def account_for(self, client_id: str, nas: str) -> str:
+        """The NAS account `client_id` signed in to `nas` with last, else the one
+        configured for that NAS. Empty means neither is known."""
+        cfg = self.nas_config(nas)
+        return str((cfg.get("accounts") or {}).get(client_id) or cfg.get("username") or "")
+
+    def accounts_on(self, nas: str) -> List[str]:
+        """Every account known on `nas`, to choose from at a sign-in."""
+        cfg = self.nas_config(nas)
+        known = [cfg.get("username"), *(cfg.get("accounts") or {}).values()]
+        return sorted({str(name) for name in known if name}, key=str.casefold)
+
     def nas_labels(self) -> Dict[str, str]:
         """What each NAS is called where a person reads it, by id."""
-        return nas_labels(self._nas_configs, unnamed="Synology NAS")
+        return nas_labels(self._nas_configs, unnamed=UNNAMED)
 
     def nas_label(self, nas: str) -> str:
         return self.nas_labels().get(nas, nas)

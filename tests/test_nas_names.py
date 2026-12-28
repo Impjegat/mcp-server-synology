@@ -93,8 +93,16 @@ class TestLearning:
         for _ in range(3):  # three clients signed in with one password
             learner.signed_in("nas1", "SID", "TOK")
         assert calls == [("https://a.test:5001", "SID", "TOK", True)]
-        assert saves == [("nas1", {"model": "DS923+", "hostname": "Home"})]
-        assert nas_labels(configs) == {"nas1": "DS923+"}
+        # One with no name yet is called "Synology" until the owner says otherwise.
+        assert saves == [("nas1", {"model": "DS923+", "hostname": "Home", "name": "Synology"})]
+        assert nas_labels(configs) == {"nas1": "Synology"}
+
+    @pytest.mark.parametrize("known", [{"model": "DS918+"}, {"name": "Office"}])
+    def test_one_that_already_goes_by_a_name_or_its_model_keeps_that(self, known):
+        configs = {"nas1": nas(**known)}
+        learner, saves, _ = self.learner(configs, {"model": "DS923+"})
+        learner.signed_in("nas1", "SID", None)
+        assert saves == [("nas1", {"model": "DS923+"})]
 
     def test_nothing_is_written_when_nothing_changed(self):
         learner, saves, _ = self.learner({"nas1": nas(model="DS923+")}, {"model": "DS923+"})
@@ -158,23 +166,30 @@ def broker(monkeypatch):
 
 class TestWhatIsShown:
     @pytest.mark.asyncio
-    async def test_there_is_one_client_list_per_nas_under_its_name_and_account(self, broker):
+    async def test_there_is_one_tab_per_nas_with_its_own_client_list(self, broker):
         private = Private(broker, Runner(OK), FakeOwner())
         async with private.client() as http:
             await sign_in(http)
             page = (await http.get("/")).text
             state = (await http.get("/api/state")).json()
-        headings = re.findall(r'<h2 class="nas" data-nas="(\w+)">([^<]+)</h2>', page)
-        assert headings == [
-            ("nas1", "DS923+, account reader"),
-            ("nas2", "Synology NAS, account reader"),
-        ]
-        first, second = page.split('<h2 class="nas"')[1:]
+        tabs = re.findall(r'role="tab" [^>]*data-nas="(\w+)"[^>]*>([^<]+)</button>', page)
+        assert tabs == [("nas1", "DS923+"), ("nas2", "Synology")]
+        first, second = page.split('role="tabpanel"')[1:]
+        assert " hidden>" not in first.split(">")[0] + ">" and " hidden" in second.split(">")[0]
         assert re.findall(r'<tr data-client="(\w+)"', first) == ["alice", "bob"]
         assert re.findall(r'<tr data-client="(\w+)"', second) == ["bob"]
-        assert "<th>NAS</th>" not in page and "<th>Account</th>" not in page
-        assert 'aria-label="Select alice on DS923+"' in page
-        assert state["nas"]["nas1"] == {"name": "DS923+", "heading": "DS923+, account reader"}
+        assert re.findall(r'<th scope="col"[^>]*>([^<]+)</th>', first) == [
+            "Client",
+            "NAS account",
+            "Folders",
+            "Expiry date",
+            "State",
+        ]
+        assert state["nas"]["nas1"] == {
+            "name": "DS923+",
+            "accounts": ["reader"],
+            "waiting": False,
+        }
 
     @pytest.mark.asyncio
     async def test_the_sign_in_page_and_the_log_use_the_name(self, broker, caplog):
@@ -190,7 +205,7 @@ class TestWhatIsShown:
                 headers={"Origin": "https://private.test"},
                 data={"csrf": token, "password": "p"},
             )
-        assert "<dt>NAS</dt><dd>DS923+</dd>" in page
+        assert "<dt>Device</dt><dd>DS923+</dd>" in page
         assert "succeeded for alice on DS923+" in caplog.text
 
     @pytest.mark.asyncio

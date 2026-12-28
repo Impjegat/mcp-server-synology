@@ -15,7 +15,10 @@
       "expires": "2027-06-30",
       "nas": ["nas1"],
       "folders": {
-        "nas1": ["/Shared/Documents", "/Shared/Photos"]
+        "nas1": [
+          {"path": "/Shared/Documents", "write": false, "delete": false},
+          {"path": "/Shared/Photos", "write": false, "delete": false}
+        ]
       }
     },
     "claude-desktop": {

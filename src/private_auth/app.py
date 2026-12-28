@@ -25,7 +25,18 @@ import logging
 import re
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -43,6 +54,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from broker.policy import GRANT_WARN_SECONDS
 from broker.runtime import BrokerRuntime
+from nas_names import MAX_ACCOUNT_LENGTH, MAX_NAME_LENGTH, UNNAMED, clean_account
 from private_auth.devices import DeviceService
 from private_auth.logbuffer import RingLogHandler
 from private_auth.login import LoginService
@@ -55,7 +67,12 @@ from private_auth.security import (
     constant_time_equal,
     origin_allowed,
 )
-from private_auth.settings import SettingsError, SettingsService
+from private_auth.settings import (
+    SettingsError,
+    SettingsService,
+    access_text,
+    client_folders,
+)
 
 logger = logging.getLogger("synology-private-login")
 
@@ -86,7 +103,10 @@ MAX_JSON_BYTES = 64 * 1024
 #      the settings page chooses and manages the NAS units.
 #   9: A NAS's self-signed certificate can be approved whatever name it was issued for.
 #      No new page; raised so the app offers Update Broker for it.
-PRIVATE_PAGE_LEVEL = 9
+#  10: Every NAS is in use at once, each with its own tab on the Clients page; signing in
+#      is a window that takes one client at a time, each with its own NAS account; write
+#      and delete access are given per folder.
+PRIVATE_PAGE_LEVEL = 10
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -238,8 +258,6 @@ body.bare h1,body.bare nav{display:none}
 h1{font-size:1.15rem;margin:0 0 1rem}
 body.web h1{font-size:1.4rem}
 h2{font-size:.8rem;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:1.8rem 0 .2rem}
-h2.nas{font-size:1rem;letter-spacing:0;text-transform:none;color:var(--fg);margin:1.4rem 0 .3rem}
-h2.nas:first-child{margin-top:0}
 a{color:var(--accent)}
 nav{margin:0 0 1rem}
 nav a{margin-right:1rem}
@@ -255,9 +273,10 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 body.bare button{width:100%;margin:0}
 form.inline{display:inline}
 form.narrow,.narrow{max-width:26rem}
+.wide{max-width:45rem}
 .bar{display:flex;gap:.5rem;margin-top:1rem}
 .row{display:flex;gap:.5rem}
-.row select,.row>div:first-child{flex:1}
+.row>div:first-child{flex:1}
 .row>div.port{width:6.5rem}
 .found{display:grid;gap:.4rem;margin-top:.8rem}
 .found button{text-align:left}
@@ -266,6 +285,10 @@ th,td{text-align:left;padding:.5rem .4rem;border-bottom:1px solid var(--line);ve
 th{font-size:.8rem;color:var(--muted);font-weight:600}
 td.num{white-space:nowrap}
 td.sel,th.sel{width:2rem;padding-right:0}
+.scroll{overflow-x:auto}
+table.clients{min-width:44rem}
+table.clients th.name{width:17%;font-size:inherit;color:inherit;font-weight:400}
+table.clients th.wide{width:45%}
 table.clients th.c,table.clients td.c{text-align:center}
 .sdot{display:inline-block;width:.8rem;height:.8rem;border-radius:50%;background:var(--muted);cursor:help;vertical-align:middle}
 .sdot.ok{background:var(--ok)}
@@ -288,31 +311,97 @@ details.client>summary:hover{background:var(--panel)}
 details.client .body{padding:0 1rem 1rem}
 ul.keys{list-style:none;margin:.6rem 0 0;padding:0}
 ul.keys li{padding:.45rem 0;border-bottom:1px solid var(--line)}
+.tabs{display:flex;gap:.25rem;margin-bottom:.5rem;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{flex:none;min-height:2.75rem;border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--muted);font-weight:600}
+.tabs button:hover{color:var(--fg)}
+.tabs button[aria-selected=true]{color:var(--fg);border-bottom-color:var(--accent)}
+.tabs button:focus-visible{outline-offset:-2px}
+.tabs button.waiting:not([aria-selected=true])::after{content:"";display:inline-block;width:.5rem;height:.5rem;margin-left:.5rem;border-radius:50%;background:var(--warn);vertical-align:middle}
+.cards{display:flex;flex-wrap:wrap;gap:.5rem}
+.card{display:flex;align-items:center;gap:.5rem;max-width:100%;padding:.35rem .75rem .35rem .6rem;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.card svg{flex:none;color:var(--accent)}
+.card span{overflow-wrap:anywhere}
+button.icon{display:grid;place-items:center;flex:none;width:2.75rem;height:2.75rem;padding:0;border:0;background:none;color:var(--muted)}
+button.icon:hover:not(:disabled){color:var(--fg);background:var(--panel)}
+.list{margin-top:1.2rem}
+.list>.scroll{padding:2px}
+.folders{display:grid;gap:.5rem;min-width:27.5rem}
+.folder{display:flex;align-items:center;gap:.25rem}
+.folder.head{font-size:.8rem;font-weight:600;color:var(--muted)}
+.folder>:first-child{flex:1;min-width:0}
+.folder input[type=text]{height:2.75rem;padding:0 .75rem;font:.9rem ui-monospace,Consolas,monospace}
+.folder label,.folder.head .tick{display:grid;place-items:center;flex:none;width:3.5rem;margin:0;font-weight:600}
+.folder label{height:2.75rem;cursor:pointer}
+.folder.head .gap{flex:none;width:2.75rem}
+input[type=checkbox]{width:1rem;height:1rem;margin:0;accent-color:var(--accent)}
+.list>button{margin-top:.6rem}
+dialog{width:25rem;max-width:calc(100% - 2rem);margin:2.5rem auto auto;padding:0;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);box-shadow:0 16px 48px rgba(0,0,0,.6)}
+dialog::backdrop{background:rgba(1,4,9,.72)}
+dialog .top{display:flex;align-items:center;justify-content:space-between;padding:.5rem .5rem .5rem 1.25rem;border-bottom:1px solid var(--line)}
+dialog h2{font-size:1.1rem;letter-spacing:0;text-transform:none;color:var(--fg);margin:0;overflow-wrap:anywhere}
+dialog .in{padding:1.1rem 1.25rem 1.25rem}
+dialog .bar{justify-content:flex-end;margin-top:1.25rem}
+.unseen{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.one b{display:block;font-size:1.05rem}
+.extra{margin-top:.5rem}
+ol.steps{list-style:none;display:flex;margin:0 0 1.25rem;padding:0}
+ol.steps li{flex:1;min-width:0;position:relative;display:flex;flex-direction:column;align-items:center;gap:.4rem;font-size:.85rem;text-align:center;color:var(--muted);overflow-wrap:anywhere}
+ol.steps .mark{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-weight:700;border:1px solid var(--line);background:var(--panel)}
+ol.steps li+li::before{content:"";position:absolute;top:14px;right:calc(50% + 22px);width:calc(100% - 44px);height:2px;background:var(--line)}
+ol.steps li.now,ol.steps li.done{color:var(--fg)}
+ol.steps li.now .mark{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+ol.steps li.done .mark{background:var(--ok);border-color:var(--ok);color:var(--bg)}
+ol.steps li.now::before,ol.steps li.done::before{background:var(--ok)!important}
+[hidden]{display:none!important}
 pre.log{margin:0;white-space:pre-wrap;word-break:break-word;font:.8rem/1.5 ui-monospace,Consolas,monospace;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:.7rem;max-height:75vh;overflow:auto}
 """
 
-# Keeps the Clients table current: the dots for the state and the expiry date and what
-# a tick box may do. It asks /api/state without touching the owner session's idle clock,
-# so a window left open cannot keep the owner signed in. A row that appeared or went
-# away reloads the page; anything else is changed in place, so a password being typed
-# and the ticks are never lost.
+# Keeps the Clients page current: the dots for the state and the expiry date, the NAS
+# account, what each device is called and what a tick box may do. It asks /api/state
+# without touching the owner session's idle clock, so a window left open cannot keep the
+# owner signed in. A row or a device that appeared or went away reloads the page, but not
+# while the sign-in window is open; anything else is changed in place, so the ticks and
+# what is being typed are never lost. It also runs the tabs, one per device.
 _DASHBOARD_JS = """
 (function(){
   const table = document.getElementById('rows');
   if(!table) return;
+  const tabs = Array.from(table.querySelectorAll('[role=tab]'));
+  const panel = tab => document.getElementById(tab.getAttribute('aria-controls'));
+  function pick(tab, focus){
+    tabs.forEach(other => {
+      const on = other === tab;
+      other.setAttribute('aria-selected', on ? 'true' : 'false');
+      other.tabIndex = on ? 0 : -1;
+      panel(other).hidden = !on;
+    });
+    if(focus) tab.focus();
+    try{sessionStorage.setItem('device', tab.dataset.nas);}catch(e){}
+    table.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => pick(tab));
+    tab.addEventListener('keydown', event => {
+      const to = {ArrowRight:i + 1, ArrowLeft:i - 1 + tabs.length, Home:0, End:tabs.length - 1}[event.key];
+      if(to === undefined) return;
+      event.preventDefault(); pick(tabs[to % tabs.length], true);
+    });
+  });
+  // The device looked at last, if the page was loaded again meanwhile.
+  try{
+    const last = tabs.find(tab => tab.dataset.nas === sessionStorage.getItem('device'));
+    if(last) pick(last);
+  }catch(e){}
   let busy = false;
   function paint(tr, row){
     const state = tr.querySelector('.sdot.state'), expiry = tr.querySelector('.sdot.expiry');
     const box = tr.querySelector('input.pair');
-    if(state){
-      state.className = 'sdot state ' + row.state_dot;
-      state.title = row.state_title; state.setAttribute('aria-label', row.state_title);
-    }
-    if(expiry){
-      expiry.className = 'sdot expiry ' + row.grant_dot;
-      expiry.title = row.grant_title; expiry.setAttribute('aria-label', row.grant_title);
-    }
-    if(box){box.dataset.state = row.state;}
+    state.className = 'sdot state ' + row.state_dot;
+    state.title = row.state_title; state.setAttribute('aria-label', row.state_title);
+    expiry.className = 'sdot expiry ' + row.grant_dot;
+    expiry.title = row.grant_title; expiry.setAttribute('aria-label', row.grant_title);
+    tr.querySelector('td.account').textContent = row.account || 'Not set';
+    box.dataset.state = row.state; box.dataset.account = row.account;
   }
   async function tick(force){
     if(busy || (document.hidden && force !== true)) return;
@@ -324,24 +413,19 @@ _DASHBOARD_JS = """
       const data = await r.json();
       const shown = table.querySelectorAll('tbody tr[data-client]');
       const same = data.rows.length === shown.length && data.rows.every((row, i) =>
-        shown[i].dataset.client === row.client && shown[i].dataset.nas === row.nas);
-      if(!same){location.reload();return;}
+        shown[i].dataset.client === row.client && shown[i].dataset.nas === row.nas)
+        && Object.keys(data.nas).length === tabs.length && tabs.every(tab => data.nas[tab.dataset.nas]);
+      if(!same){if(!document.querySelector('dialog[open]')) location.reload(); return;}
       data.rows.forEach((row, i) => paint(shown[i], row));
-      // The model is read just after the first sign-in, so the name can change here.
-      table.querySelectorAll('h2[data-nas]').forEach(h => {
-        const nas = data.nas[h.dataset.nas];
-        if(!nas) return;
-        h.textContent = nas.heading;
-        table.querySelectorAll('input.pair').forEach(box => {
-          if(box.dataset.nas === h.dataset.nas){
-            box.dataset.nasName = nas.name;
-            box.setAttribute('aria-label', 'Select ' + box.dataset.client + ' on ' + nas.name);
-          }
-        });
+      tabs.forEach(tab => {
+        const nas = data.nas[tab.dataset.nas];
+        tab.textContent = nas.name;
+        tab.classList.toggle('waiting', nas.waiting);
+        panel(tab).dataset.nasName = nas.name;
+        panel(tab).dataset.accounts = JSON.stringify(nas.accounts);
       });
       table.dataset.signature = data.signature;
-      const form = table.closest('form');
-      if(form){form.dispatchEvent(new Event('change',{bubbles:true}));}
+      table.dispatchEvent(new Event('change',{bubbles:true}));
     }catch(e){}finally{busy=false;}
   }
   document.addEventListener('clients:refresh', () => tick(true));
@@ -370,108 +454,183 @@ _LOG_JS = """
 })();
 """
 
-# The Clients table's form. Tick some clients or all of them, type the NAS password
-# once, and it signs in every ticked client that is not connected, one pair at a time,
-# or disconnects the ticked ones that are. The password lives only in the page's field:
-# it is sent with each step, never stored, and the field is cleared as soon as the run
-# ends, wrongly or not. It stops at the first failure, so a typo costs one attempt on
-# one pair and not one on every pair.
+# The choice of the NAS account at a sign-in: the ones known on that NAS, or another one,
+# whose name is then typed. For the sign-in window and for the page of one request.
+_ACCOUNT_JS = """
+function accountChoice(form){
+  const select = form.elements.account, typed = form.elements.username;
+  function show(focus){
+    const other = select.value === '';
+    typed.hidden = !other; typed.required = other;
+    if(!other) typed.value = '';
+    if(other && focus) typed.focus();
+  }
+  select.addEventListener('change', () => show(true));
+  show(false);
+  return {
+    value: () => select.value || typed.value.trim(),
+    set(accounts, account){
+      select.textContent = '';
+      accounts.forEach(name => select.add(new Option(name, name)));
+      select.add(new Option('Another account...', ''));
+      select.value = accounts.includes(account) ? account : (accounts[0] || '');
+      typed.value = ''; show(false);
+    }
+  };
+}
+document.addEventListener('DOMContentLoaded', () => {
+  const alone = document.getElementById('login');
+  if(alone) accountChoice(alone);
+});
+"""
+
+# The Clients page's buttons and its sign-in window. Tick some clients of the device on
+# show, and Sign in takes the ones that are not connected one at a time: the account, its
+# password and its code are typed for each, and the next client comes once the one before
+# is connected. Closing the window keeps the ones that are. A password lives only in the
+# window's field: it is sent with that one step, never stored, and the field is cleared
+# as soon as the step has worked or the window closes.
 _LOGIN_ALL_JS = """
 (function(){
-  const form = document.getElementById('clients');
-  if(!form) return;
-  const msg = document.getElementById('msg');
-  const go = document.getElementById('go');
-  const drop = document.getElementById('drop');
-  const alls = Array.from(form.querySelectorAll('input.all'));
+  const page = document.getElementById('clients'), dialog = document.getElementById('signin-window');
+  if(!page || !dialog) return;
+  const form = dialog.querySelector('form'), steps = document.getElementById('steps'), one = document.getElementById('one');
+  const msg = document.getElementById('msg'), problem = document.getElementById('signin-msg');
+  const go = document.getElementById('go'), drop = document.getElementById('drop'), submit = document.getElementById('signin-go');
+  const password = form.elements.password, otp = form.elements.otp;
+  const account = accountChoice(form);
   const csrf = form.elements.csrf.value;
-  let running = false;
-  const boxes = (within) => Array.from((within || form).querySelectorAll('input.pair'));
-  function say(text, bad){msg.textContent = text; msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;}
+  const ENDED = 'Your passkey sign-in has ended. Reload this page and sign in again.';
+  let dropping = false;
+  let queue = [], at = 0, sending = null, tried = false;
+  const panel = () => page.querySelector('[role=tabpanel]:not([hidden])');
+  const boxes = () => Array.from(panel().querySelectorAll('input.pair'));
+  function say(place, text){place.textContent = text; place.className = 'note error'; place.hidden = !text;}
   function sync(){
-    const on = boxes().filter(box => box.checked);
-    // One box in the heading of each NAS's list, for that list.
-    alls.forEach(all => {
-      const list = boxes(all.closest('table')), ticked = list.filter(box => box.checked);
-      all.checked = ticked.length > 0 && ticked.length === list.length;
-      all.indeterminate = ticked.length > 0 && ticked.length < list.length;
+    page.querySelectorAll('[role=tabpanel]').forEach(list => {
+      const all = list.querySelector('input.all'), every = Array.from(list.querySelectorAll('input.pair'));
+      if(!all) return;
+      const ticked = every.filter(box => box.checked);
+      all.checked = ticked.length > 0 && ticked.length === every.length;
+      all.indeterminate = ticked.length > 0 && ticked.length < every.length;
     });
-    go.disabled = running || !on.some(box => box.dataset.state !== 'connected');
-    drop.disabled = running || !on.some(box => box.dataset.state !== 'not connected');
+    const on = boxes().filter(box => box.checked);
+    go.disabled = dropping || !on.some(box => box.dataset.state !== 'connected');
+    drop.disabled = dropping || !on.some(box => box.dataset.state !== 'not connected');
   }
-  form.addEventListener('change', (event)=>{
-    const all = event.target;
-    if(alls.includes(all)){boxes(all.closest('table')).forEach(box => {box.checked = all.checked;});}
+  page.addEventListener('change', event => {
+    if(event.target.classList.contains('all')) boxes().forEach(box => {box.checked = event.target.checked;});
     sync();
   });
   sync();
-  form.addEventListener('submit', async (event)=>{
-    event.preventDefault();
-    const password = form.elements.password, otp = form.elements.otp, user = form.elements.username;
-    const todo = boxes().filter(box => box.checked && box.dataset.state !== 'connected');
-    if(!todo.length) return;
-    if(!password.value){say('Enter the NAS password.', true); password.focus(); return;}
-    running = true; sync();
-    try{
-      for(const box of todo){
-        const label = box.dataset.client + ' on ' + box.dataset.nasName;
-        say('Signing in ' + label + '...', false);
-        let response, answer = {};
-        try{
-          response = await fetch('/api/login-all/step',{
-            method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin',
-            body: JSON.stringify({csrf:csrf, client:box.dataset.client, nas:box.dataset.nas,
-              password:password.value, otp:otp.value, username:user ? user.value : ''})});
-          answer = await response.json().catch(()=>({}));
-        }catch(error){say('The broker could not be reached.', true); return;}
-        if(response.status===401 || (response.status===403 && !answer.code)){
-          say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;
-        }
-        if(answer.ok){
-          box.checked = false; box.dataset.state = 'connected';
-          continue;
-        }
-        const code = answer.code, text = answer.message || 'The sign-in did not complete.';
-        if(code==='403' || code==='404'){
-          otp.value = ''; otp.focus();
-          say(label + ': ' + text + ' Enter a code, then press the button again to carry on with the rest.', true);
-        }else if(code==='400'){
-          password.value = ''; otp.value = ''; password.focus();
-          say(label + ': ' + text + ' Nothing else was tried. Retype the password and press the button again.', true);
-        }else{
-          say(label + ': ' + text, true);
-        }
-        return;
+  const refresh = () => document.dispatchEvent(new Event('clients:refresh'));
+  function send(path, box){
+    return fetch(path,{method:'POST', credentials:'same-origin', redirect:'manual',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({csrf:csrf, client:box.dataset.client, nas:box.dataset.nas})});
+  }
+
+  // -- the window --
+  function busy(on){
+    Array.from(form.elements).forEach(field => {if(!field.classList.contains('closes')) field.disabled = on;});
+    submit.textContent = on ? 'Signing in...' : 'Sign in';
+  }
+  function show(){
+    const box = queue[at], list = box.closest('[role=tabpanel]');
+    document.getElementById('signin-title').textContent = 'Sign in to ' + list.dataset.nasName;
+    one.hidden = queue.length > 1; steps.hidden = queue.length < 2;
+    one.querySelector('b').textContent = box.dataset.client;
+    steps.textContent = '';
+    queue.forEach((step, i) => {
+      const item = document.createElement('li'), mark = document.createElement('span');
+      item.className = i < at ? 'done' : i === at ? 'now' : '';
+      if(i === at) item.setAttribute('aria-current', 'step');
+      mark.className = 'mark'; mark.textContent = i < at ? '\u2713' : String(i + 1);
+      mark.setAttribute('aria-hidden', 'true');
+      item.append(mark, step.dataset.client);
+      if(i < at){
+        const done = document.createElement('span'); done.className = 'unseen'; done.textContent = ' signed in';
+        item.append(done);
       }
-      password.value = ''; otp.value = '';
-      msg.hidden = true;
-    }finally{
-      running = false; sync();
-      document.dispatchEvent(new Event('clients:refresh'));
-    }
+      steps.append(item);
+    });
+    password.value = ''; otp.value = ''; say(problem, ''); tried = false;
+    account.set(JSON.parse(list.dataset.accounts), box.dataset.account);
+    busy(false);
+    (account.value() ? password : form.elements.username).focus();
+  }
+  go.addEventListener('click', () => {
+    queue = boxes().filter(box => box.checked && box.dataset.state !== 'connected');
+    if(!queue.length) return;
+    queue.forEach(box => {box.dataset.before = box.dataset.state;});
+    at = 0; say(msg, ''); dialog.showModal(); show();
   });
-  drop.addEventListener('click', async ()=>{
+  dialog.querySelectorAll('button.closes').forEach(button => button.addEventListener('click', () => dialog.close()));
+  dialog.addEventListener('close', async () => {
+    const box = queue[at], open = sending;
+    sending = null; password.value = ''; otp.value = ''; busy(false);
+    // A sign-in still on its way is withdrawn, so that it cannot connect after all; and a
+    // request that only this window made does not stay behind as one that is waiting.
+    if(box && (open || (tried && box.dataset.before === 'not connected'))){
+      try{await send('/pending/cancel', box);}catch(error){}
+    }
+    queue = []; at = 0; refresh();
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if(sending || !queue.length) return;
+    const name = account.value();
+    if(!name){form.elements.username.focus(); return;}
+    if(!password.value){password.focus(); return;}
+    const box = queue[at], mine = sending = {};
+    const body = JSON.stringify({csrf:csrf, client:box.dataset.client, nas:box.dataset.nas,
+      password:password.value, otp:otp.value, username:name});
+    tried = true; say(problem, ''); busy(true);
+    let status = 0, answer = {};
+    try{
+      const response = await fetch('/api/login-all/step',{method:'POST',
+        headers:{'Content-Type':'application/json'}, credentials:'same-origin', body:body});
+      status = response.status;
+      answer = await response.json().catch(() => ({}));
+    }catch(error){}
+    if(sending !== mine) return;  // the window was closed meanwhile
+    sending = null;
+    if(answer.ok){
+      const list = box.closest('[role=tabpanel]'), known = JSON.parse(list.dataset.accounts);
+      if(!known.includes(name)) list.dataset.accounts = JSON.stringify(known.concat(name));
+      box.checked = false; box.dataset.state = 'connected'; box.dataset.account = name;
+      sync(); refresh();
+      if(at + 1 < queue.length){at += 1; show();}
+      else{
+        // Clients that were connected already are unticked too, so that the next press of
+        // Disconnect does not take them along unnoticed.
+        boxes().forEach(other => {other.checked = false;});
+        queue = []; sync(); dialog.close();
+      }
+      return;
+    }
+    busy(false);
+    if(!status) say(problem, 'The broker could not be reached.');
+    else if(status === 401 || (status === 403 && !answer.code)) say(problem, ENDED);
+    else say(problem, answer.message || 'The sign-in did not complete.');
+    if(answer.code === '400') password.value = '';
+    if(['400', '403', '404'].includes(answer.code)) otp.value = '';
+    (['403', '404'].includes(answer.code) ? otp : password).focus();
+  });
+
+  drop.addEventListener('click', async () => {
     const todo = boxes().filter(box => box.checked && box.dataset.state !== 'not connected');
     if(!todo.length) return;
-    running = true; sync();
+    dropping = true; say(msg, ''); sync();
     try{
       for(const box of todo){
-        const path = box.dataset.state === 'connected' ? '/disconnect' : '/pending/cancel';
-        const body = new URLSearchParams({csrf:csrf, client:box.dataset.client, nas:box.dataset.nas});
-        const r = await fetch(path,{method:'POST', credentials:'same-origin', redirect:'manual',
-          headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: body});
-        if(r.status===401 || r.status===403){
-          say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;
-        }
-        if(!r.ok && r.type !== 'opaqueredirect'){say('That client could not be disconnected.', true); return;}
+        const r = await send(box.dataset.state === 'connected' ? '/disconnect' : '/pending/cancel', box);
+        if(r.status===401 || r.status===403){say(msg, ENDED); return;}
+        if(!r.ok && r.type !== 'opaqueredirect'){say(msg, 'That client could not be disconnected.'); return;}
         box.checked = false;
       }
-      msg.hidden = true;
-    }catch(error){say('The broker could not be reached.', true);}
-    finally{
-      running = false; sync();
-      document.dispatchEvent(new Event('clients:refresh'));
-    }
+    }catch(error){say(msg, 'The broker could not be reached.');}
+    finally{dropping = false; sync(); refresh();}
   });
 })();
 """
@@ -494,13 +653,27 @@ _SETTINGS_JS = """
     });
     msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;
   }
-  function syncDelete(){
-    form.querySelectorAll('details[data-client]').forEach(box=>{
-      const write = box.querySelector('input[data-kind=write]'), del = box.querySelector('input[data-kind=delete]');
-      del.disabled = !write.checked; if(!write.checked) del.checked = false;
+  // Deleting takes write access: ticking Delete ticks Write, unticking Write unticks Delete.
+  form.addEventListener('change', event => {
+    const box = event.target, row = box.closest('.folder');
+    if(!row) return;
+    if(box.dataset.kind === 'delete' && box.checked) row.querySelector('input[data-kind=write]').checked = true;
+    if(box.dataset.kind === 'write' && !box.checked) row.querySelector('input[data-kind=delete]').checked = false;
+  });
+  form.querySelectorAll('.list').forEach(list => {
+    const rows = list.querySelector('.folders'), blank = list.querySelector('template');
+    list.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if(!button) return;
+      if(button.dataset.action === 'add-folder'){
+        rows.append(blank.content.cloneNode(true));
+        rows.lastElementChild.querySelector('input[data-kind=path]').focus();
+      }else if(button.dataset.action === 'remove-folder'){
+        button.closest('.folder').remove();
+        list.querySelector('[data-action=add-folder]').focus();
+      }
     });
-  }
-  form.addEventListener('change', syncDelete); syncDelete();
+  });
   function collect(){
     const session = {};
     form.querySelectorAll('input[data-field]').forEach(input=>{
@@ -509,11 +682,13 @@ _SETTINGS_JS = """
     const clients = {};
     form.querySelectorAll('details[data-client]').forEach(box=>{
       const folders = {};
-      box.querySelectorAll('textarea[data-nas]').forEach(area=>{folders[area.dataset.nas] = area.value.split('\\n');});
-      clients[box.dataset.client] = {
-        write: box.querySelector('input[data-kind=write]').checked,
-        delete: box.querySelector('input[data-kind=delete]').checked,
-        folders: folders};
+      box.querySelectorAll('.list').forEach(list=>{
+        folders[list.dataset.nas] = Array.from(list.querySelectorAll('.folder[data-row]')).map(row=>({
+          path: row.querySelector('input[data-kind=path]').value,
+          write: row.querySelector('input[data-kind=write]').checked,
+          delete: row.querySelector('input[data-kind=delete]').checked}));
+      });
+      clients[box.dataset.client] = {folders: folders};
     });
     return {session, clients};
   }
@@ -570,7 +745,7 @@ _DEVICES_JS = """
     const off = buttons().filter(button => !button.disabled);
     off.forEach(button => {button.disabled = true;});
     try{
-      if(change.action !== 'connect' && change.action !== 'remove') say('Checking...', false);
+      if(change.action !== 'remove') say('Checking...', false);
       const begun = await post('/api/devices/begin', {csrf, change});
       if(begun.status===401 || (begun.status===403 && !begun.data.message)){
         say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;
@@ -588,15 +763,11 @@ _DEVICES_JS = """
       if(!done.data.ok){say(done.data.message || 'The change was not saved.', true); return;}
       location.href = next;
     }catch(error){say('The change could not be sent.', true);}
-    finally{off.forEach(button => {button.disabled = false;}); sync();}
+    finally{off.forEach(button => {button.disabled = false;});}
   }
-  const choice = document.getElementById('device-choice'), connect = document.getElementById('device-connect');
-  function sync(){connect.disabled = !choice.value || choice.value === choice.dataset.now;}
-  choice.addEventListener('change', sync); sync();
-  connect.addEventListener('click', ()=>run({action:'connect', nas:choice.value}, '/'));
   function typed(form){
     const of = kind => form.querySelector('input[data-kind=' + kind + ']').value;
-    return {host:of('host'), port:Number(of('port')), username:of('username'), name:of('name')};
+    return {host:of('host'), port:Number(of('port')), name:of('name')};
   }
   // Fills the Add form in; nothing is added until the owner presses Add.
   const search = document.getElementById('device-find');
@@ -618,7 +789,7 @@ _DEVICES_JS = """
         pick.addEventListener('click', ()=>{
           form.querySelector('input[data-kind=host]').value = nas.host;
           form.querySelector('input[data-kind=port]').value = nas.port;
-          form.querySelector('input[data-kind=username]').focus();
+          form.querySelector('input[data-kind=name]').focus();
         });
         list.appendChild(pick);
       });
@@ -817,6 +988,86 @@ def _dot(kind: str, colour: str, tip: str) -> str:
     )
 
 
+_FOLDER_ICON = (
+    '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" '
+    'stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.7 12.3V3.7c0-.5.4-1 '
+    '1-1h3.1l1.6 1.8h5.9c.6 0 1 .4 1 1v6.8c0 .6-.4 1-1 1H2.7c-.6 0-1-.4-1-1z"/></svg>'
+)
+_CROSS_ICON = (
+    '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" '
+    'stroke-width="1.6" stroke-linecap="round"><path d="M2 2l10 10M12 2L2 12"/></svg>'
+)
+
+
+def _folder_cards(folders: Mapping[str, Tuple[bool, bool]]) -> str:
+    """A card for each folder with its name; hovering over it gives the whole location
+    and what may be done there."""
+    if not folders:
+        return '<span class="muted">None</span>'
+    cards = []
+    for path, access in folders.items():
+        name = path.rstrip("/").rpartition("/")[2] or path
+        allowed = access_text(*access)
+        tip = html.escape(f"{path}\n{allowed[:1].upper()}{allowed[1:]}")
+        cards.append(
+            f'<div class="card" title="{tip}">{_FOLDER_ICON}<span>{html.escape(name)}</span></div>'
+        )
+    return f'<div class="cards">{"".join(cards)}</div>'
+
+
+def _folder_row(path: str = "", write: bool = False, delete: bool = False) -> str:
+    place, about = html.escape(path), html.escape(path or "new folder")
+
+    def tick(kind: str, on: bool) -> str:
+        return (
+            f'<label title="{kind.capitalize()}"><input type="checkbox" data-kind="{kind}" '
+            f'aria-label="{kind.capitalize()} access to {about}"{" checked" if on else ""}></label>'
+        )
+
+    return (
+        '<div class="folder" data-row><input type="text" data-kind="path" spellcheck="false" '
+        f'autocomplete="off" aria-label="Folder location" placeholder="/share/folder" '
+        f'value="{place}" title="{place}">{tick("write", write)}{tick("delete", delete)}'
+        '<button type="button" class="icon" data-action="remove-folder" aria-label="Remove folder" '
+        f'title="Remove folder">{_CROSS_ICON}</button></div>'
+    )
+
+
+def _folder_list(nas: Mapping[str, Any]) -> str:
+    """One client's folders on one device, each with its whole location and what may be
+    done there. A new one only allows reading until something is ticked."""
+    rows = "".join(_folder_row(f["path"], f["write"], f["delete"]) for f in nas["folders"])
+    return (
+        f'<div class="list" data-nas="{html.escape(nas["alias"])}"><div class="scroll">'
+        '<div class="folders"><div class="folder head" aria-hidden="true">'
+        f'<span>Folder on {html.escape(nas["label"])}</span><span class="tick">Write</span>'
+        f'<span class="tick">Delete</span><span class="gap"></span></div>{rows}</div></div>'
+        '<button type="button" data-action="add-folder">Add folder</button>'
+        f"<template>{_folder_row()}</template></div>"
+    )
+
+
+def _login_fields(accounts: Sequence[str] = (), chosen: str = "") -> str:
+    """The account, its password and its code, under each other. Without the page's
+    script the field for another account is simply there, and wins when it is filled in."""
+    options = "".join(
+        f'<option value="{html.escape(name)}"{" selected" if name == chosen else ""}>'
+        f"{html.escape(name)}</option>"
+        for name in accounts
+    )
+    return (
+        '<label for="account">Account name</label>'
+        f'<select id="account" name="account">{options}<option value="">Another account...</option></select>'
+        '<input class="extra" name="username" type="text" aria-label="New account name" '
+        f'placeholder="New account name" autocomplete="off" spellcheck="false" maxlength="{MAX_ACCOUNT_LENGTH}">'
+        '<label for="password">Account password</label>'
+        '<input id="password" name="password" type="password" autocomplete="current-password" required>'
+        '<label for="otp">Account verification code</label>'
+        '<input id="otp" name="otp" type="text" inputmode="numeric" '
+        'autocomplete="one-time-code" maxlength="10">'
+    )
+
+
 def _notice(text: str, error: bool = False) -> str:
     return f'<p class="note{" error" if error else ""}" role="status">{html.escape(text)}</p>'
 
@@ -952,6 +1203,7 @@ class PrivateLoginApp:
                         "client": client.name,
                         "nas": nas,
                         "nas_name": labels.get(nas, nas),
+                        "account": self.login.account_for(client.name, nas),
                         "state": state,
                         # What the dots show, and what they say when hovered over.
                         "state_dot": state_dot,
@@ -973,20 +1225,20 @@ class PrivateLoginApp:
                 )
         # The page has one list per NAS, so the rows come in that order; the sort is
         # stable, which keeps the clients in the policy's order within each.
-        return sorted(rows, key=lambda row: row["nas"])
+        order = list(labels)
+        return sorted(rows, key=lambda row: order.index(row["nas"]))
 
-    def _nas_headings(self, rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
-        """For each NAS in `rows`, by id: its name, and the heading of its client list,
-        which also says the account every client there signs in as."""
-        headings = {}
-        for row in rows:
-            account = self.login.account_for(row["nas"])
-            headings[row["nas"]] = {
-                "name": row["nas_name"],
-                "heading": f"{row['nas_name']}, "
-                + (f"account {account}" if account else "you type the account"),
+    def _devices_shown(self, rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """For each NAS, by id: what its tab says, the accounts to choose from there, and
+        whether a client there is waiting for a sign-in."""
+        return {
+            nas: {
+                "name": label,
+                "accounts": self.login.accounts_on(nas),
+                "waiting": any(r["nas"] == nas and r["state"] == "waiting" for r in rows),
             }
-        return headings
+            for nas, label in self.runtime.nas_labels().items()
+        }
 
     @staticmethod
     def _signature(rows: Sequence[Dict[str, Any]]) -> str:
@@ -1129,43 +1381,51 @@ class PrivateLoginApp:
         notice = (
             None if progress and not running else _NOTICES.get(request.query_params.get("m", ""))
         )
-        headings = self._nas_headings(snapshot)
-        lists: Dict[str, List[str]] = {nas: [] for nas in headings}
-        needs_account = False
+        devices = self._devices_shown(snapshot)
+        lists: Dict[str, List[str]] = {nas: [] for nas in devices}
         for entry in snapshot:
             client = self.runtime.policy.clients[entry["client"]]
-            needs_account = needs_account or not self.login.account_for(entry["nas"])
             name, nas_id = html.escape(entry["client"]), html.escape(entry["nas"])
-            nas_name = html.escape(entry["nas_name"])
-            roots = ", ".join(client.folders.get(entry["nas"], ())) or "none"
+            account = html.escape(entry["account"])
             box = (
                 f'<input type="checkbox" class="pair" data-client="{name}" data-nas="{nas_id}" '
-                f'data-state="{html.escape(entry["state"])}" data-nas-name="{nas_name}" '
-                f'aria-label="Select {name} on {nas_name}">'
+                f'data-state="{html.escape(entry["state"])}" data-account="{account}" '
+                f'aria-label="Select {name}">'
             )
             lists[entry["nas"]].append(
                 f'<tr data-client="{name}" data-nas="{nas_id}"><td class="sel">{box}</td>'
-                f"<td>{name}</td>"
-                f"<td>{len(client.allowed_tools())}</td><td>{html.escape(roots)}</td>"
+                f'<th scope="row" class="name">{name}</th>'
+                f'<td class="account">{account or "Not set"}</td>'
+                f"<td>{_folder_cards(client_folders(client, entry['nas']))}</td>"
                 f'<td class="c">{_dot("expiry", entry["grant_dot"], entry["grant_title"])}</td>'
                 f'<td class="c">{_dot("state", entry["state_dot"], entry["state_title"])}</td></tr>'
             )
-        username_field = (
-            '<label for="username">NAS account name (for units with no configured account)</label>'
-            '<input id="username" name="username" type="text" autocomplete="username">'
-            if needs_account
-            else ""
-        )
-        tables = "".join(
-            f'<h2 class="nas" data-nas="{html.escape(nas)}">{html.escape(headings[nas]["heading"])}</h2>'
-            '<table class="clients"><thead><tr><th class="sel">'
-            '<input type="checkbox" class="all" aria-label="Select all"></th>'
-            "<th>Client</th><th>Tools</th><th>Folders</th>"
-            '<th class="c">Expiry date</th><th class="c">State</th></tr></thead><tbody>'
-            + "".join(rows)
-            + "</tbody></table>"
-            for nas, rows in lists.items()
-        )
+        tabs, panels = [], []
+        for number, (nas, device) in enumerate(devices.items()):
+            nas_id, label = html.escape(nas), html.escape(device["name"])
+            shown = number == 0
+            tabs.append(
+                f'<button type="button" role="tab" id="tab-{nas_id}" aria-controls="list-{nas_id}" '
+                f'aria-selected="{"true" if shown else "false"}" tabindex="{0 if shown else -1}" '
+                f'data-nas="{nas_id}"{" class=waiting" if device["waiting"] else ""}>{label}</button>'
+            )
+            table = (
+                '<div class="scroll"><table class="clients"><thead><tr><th scope="col" class="sel">'
+                '<input type="checkbox" class="all" aria-label="Select all"></th>'
+                '<th scope="col">Client</th><th scope="col">NAS account</th>'
+                '<th scope="col" class="wide">Folders</th>'
+                '<th scope="col" class="c">Expiry date</th><th scope="col" class="c">State</th>'
+                f"</tr></thead><tbody>{''.join(lists[nas])}</tbody></table></div>"
+                if lists[nas]
+                else '<p class="muted">No client uses this device yet. Give one a folder on it '
+                "in Settings.</p>"
+            )
+            panels.append(
+                f'<div role="tabpanel" id="list-{nas_id}" aria-labelledby="tab-{nas_id}" '
+                f'data-nas-name="{label}" '
+                f'data-accounts="{html.escape(json.dumps(device["accounts"]))}"'
+                f"{'' if shown else ' hidden'}>{table}</div>"
+            )
         # A browser has no app around it, so it keeps a way to end the owner's session.
         end_session = (
             ""
@@ -1174,23 +1434,25 @@ class PrivateLoginApp:
             '<button type="submit">End this session</button></form>'
         )
         body = (
-            (_notice(notice) if notice else "")
-            + '<form id="clients" method="post" action="/login-all" autocomplete="off">'
+            (_notice(notice) if notice else "") + '<div id="clients">'
+            f'<div id="rows" data-signature="{html.escape(self._signature(snapshot))}">'
+            f'<div class="tabs" role="tablist" aria-label="Synology devices">{"".join(tabs)}</div>'
+            + "".join(panels)
+            + '</div><div class="bar"><button id="go" type="button" class="primary" disabled>Sign in'
+            '</button><button id="drop" type="button" disabled>Disconnect</button></div>'
+            '<p id="msg" class="note" role="alert" hidden></p></div>'
+            '<dialog id="signin-window" aria-labelledby="signin-title">'
+            '<form method="post" action="/login-all" autocomplete="off">'
             + _hidden(session.csrf_token)
-            + f'<div id="rows" data-signature="{html.escape(self._signature(snapshot))}">'
-            + tables
-            + "</div>"
-            + '<div class="narrow">'
-            + username_field
-            + '<label for="password">NAS password</label>'
-            '<input id="password" name="password" type="password" autocomplete="current-password">'
-            '<label for="otp">Verification code</label>'
-            '<input id="otp" name="otp" type="text" inputmode="numeric" '
-            'autocomplete="one-time-code" maxlength="10">'
-            '<div class="bar"><button id="go" type="submit" class="primary" disabled>Sign in</button>'
-            '<button id="drop" type="button" disabled>Disconnect</button></div>'
-            '<p id="msg" class="note" role="status" hidden></p></div></form>'
-            + (f"<p>{end_session}</p>" if end_session else "")
+            + '<div class="top"><h2 id="signin-title">Sign in</h2>'
+            f'<button type="button" class="icon closes" aria-label="Close">{_CROSS_ICON}</button></div>'
+            '<div class="in"><ol id="steps" class="steps" aria-label="Clients to sign in" hidden></ol>'
+            '<div id="one" class="one"><span class="muted">Client</span><b></b></div>'
+            + _login_fields()
+            + '<p id="signin-msg" class="note" role="alert" hidden></p>'
+            '<div class="bar"><button type="button" class="closes">Cancel</button>'
+            '<button id="signin-go" type="submit" class="primary">Sign in</button></div>'
+            "</div></form></dialog>" + (f"<p>{end_session}</p>" if end_session else "")
         )
         # After a duplicate submission, look again in a moment for as long as the first
         # one is running; the table says Connected once it has finished, and then the
@@ -1198,7 +1460,7 @@ class PrivateLoginApp:
         return _page(
             "Clients",
             body,
-            scripts=("login_all.js", "dashboard.js"),
+            scripts=("account.js", "login_all.js", "dashboard.js"),
             nav=True,
             refresh_to="/?m=progress" if running else None,
         )
@@ -1215,6 +1477,7 @@ class PrivateLoginApp:
         session: OwnerSession,
         message: Optional[Tuple[str, bool]],
         status: int = 200,
+        chosen: str = "",
     ) -> Response:
         pending = self.runtime.sessions.find_pending(request_id)
         if pending is None:
@@ -1224,33 +1487,25 @@ class PrivateLoginApp:
                 404,
             )
         client = self.runtime.policy.clients[pending.owner]
-        account = self.login.account_for(pending.nas)
-        roots = client.folders.get(pending.nas, ())
+        accounts = self.login.accounts_on(pending.nas)
+        account = chosen or self.login.account_for(client.name, pending.nas)
+        if account and account not in accounts:
+            accounts = [*accounts, account]
         facts = (
             '<dl class="facts">'
-            f"<dt>NAS</dt><dd>{html.escape(self.runtime.nas_label(pending.nas))}</dd>"
-            f"<dt>Account</dt><dd>{html.escape(account) if account else 'not set; you will type it'}</dd>"
-            f"<dt>Requested by</dt><dd>{html.escape(client.name)}</dd>"
-            f"<dt>Tools it may use</dt><dd>{len(client.allowed_tools())}</dd>"
-            f"<dt>Folders it may reach</dt><dd>{html.escape(', '.join(roots)) if roots else 'none'}</dd>"
+            f"<dt>Device</dt><dd>{html.escape(self.runtime.nas_label(pending.nas))}</dd>"
+            f"<dt>Client</dt><dd>{html.escape(client.name)}</dd>"
+            f"<dt>Folders</dt><dd>{_folder_cards(client_folders(client, pending.nas))}</dd>"
             "</dl>"
         )
-        username_field = (
-            ""
-            if account
-            else '<label for="username">NAS account name</label><input id="username" name="username" type="text" autocomplete="username">'
-        )
         form = (
-            f'<form method="post" action="/login/{html.escape(request_id)}" autocomplete="off">{_hidden(session.csrf_token)}'
-            f"{username_field}"
-            '<label for="password">NAS password</label>'
-            '<input id="password" name="password" type="password" autocomplete="current-password" required>'
-            '<label for="otp">Verification code (only if the account uses one)</label>'
-            '<input id="otp" name="otp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10">'
-            '<p><button type="submit">Sign in</button> <a href="/">Cancel</a></p></form>'
+            f'<form id="login" class="narrow" method="post" action="/login/{html.escape(request_id)}" '
+            f'autocomplete="off">{_hidden(session.csrf_token)}{_login_fields(accounts, account)}'
+            '<div class="bar"><button type="submit" class="primary">Sign in</button></div></form>'
+            '<p><a href="/">Cancel</a></p>'
         )
         note = _notice(message[0], message[1]) if message else ""
-        return _page("Sign in to the NAS", note + facts + form, status)
+        return _page("Sign in to the NAS", note + facts + form, status, scripts=("account.js",))
 
     # -- actions -------------------------------------------------------------
 
@@ -1263,11 +1518,13 @@ class PrivateLoginApp:
         if pending is None:
             return RedirectResponse("/?m=expired", status_code=303)
 
+        account = clean_account(form.get("username")) or clean_account(form.get("account"))
+        if "account" in form and not account:
+            return self._render_login(
+                request_id, session, ("Enter the NAS account name.", True), status=200
+            )
         outcome = await self.login.attempt(
-            pending,
-            password=form.get("password", ""),
-            otp=form.get("otp"),
-            username=form.get("username"),
+            pending, password=form.get("password", ""), otp=form.get("otp"), username=account
         )
         form.clear()
         if outcome.ok:
@@ -1289,7 +1546,7 @@ class PrivateLoginApp:
             # worked look as though nothing happened. Show the table instead.
             return RedirectResponse("/?m=progress", status_code=303)
         status = {"locked": 429}.get(outcome.code, 200)
-        return self._render_login(request_id, session, (outcome.message, True), status=status)
+        return self._render_login(request_id, session, (outcome.message, True), status, account)
 
     async def _pair_action(self, request: Request, action: str) -> Response:
         _, form, refusal = await self._authorized_form(request)
@@ -1362,7 +1619,7 @@ class PrivateLoginApp:
         return JSONResponse(
             {
                 "rows": rows,
-                "nas": self._nas_headings(rows),
+                "nas": self._devices_shown(rows),
                 "signature": self._signature(rows),
             }
         )
@@ -1491,34 +1748,21 @@ class PrivateLoginApp:
             )
         parts.append(self._devices_section(session))
         parts.append(
-            f'<form id="settings" class="narrow" method="post" action="/settings">{_hidden(session.csrf_token)}'
+            f'<form id="settings" class="wide" method="post" action="/settings">{_hidden(session.csrf_token)}'
         )
-        parts.append("<h2>This app</h2>")
+        parts.append('<div class="narrow"><h2>This app</h2>')
         parts.append(number("Sign out when unused for (minutes)", "owner_idle_minutes", "1"))
         parts.append(number("Sign out after (hours)", "owner_absolute_hours", "0.5"))
         parts.append("<h2>NAS sessions</h2>")
         parts.append(number("End when unused for (minutes)", "idle_minutes", "1"))
         parts.append(number("End after (hours)", "absolute_hours", "0.5"))
-        parts.append("<h2>Clients</h2>")
+        parts.append("</div><h2>Clients</h2>")
         for client in view["clients"]:
             name = html.escape(client["name"])
             parts.append(
                 f'<details class="client" data-client="{name}"><summary>{name}</summary><div class="body">'
             )
-            parts.append(
-                f'<label class="check"><input type="checkbox" data-kind="write"{" checked" if client["write"] else ""}> '
-                "Write access</label>"
-                f'<label class="check"><input type="checkbox" data-kind="delete"{" checked" if client["delete"] else ""}> '
-                "Delete access</label>"
-            )
-            for nas in client["nas"]:
-                alias = html.escape(nas["alias"])
-                field = f"folders-{name}-{alias}"
-                parts.append(
-                    f'<label for="{field}">Folders on {html.escape(nas["label"])}, one per line</label>'
-                    f'<textarea id="{field}" rows="4" data-nas="{alias}" spellcheck="false">'
-                    f'{html.escape(chr(10).join(nas["roots"]))}</textarea>'
-                )
+            parts += [_folder_list(nas) for nas in client["nas"]]
             parts.append("</div></details>")
         parts.append(
             '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div></form>'
@@ -1533,20 +1777,12 @@ class PrivateLoginApp:
         )
 
     def _devices_section(self, session: OwnerSession) -> str:
-        """Which NAS the broker is connected to, the others to choose from, and the form
-        that adds one."""
+        """The NAS units in use, each with what can be changed about it, and the form that
+        adds one."""
         if self.devices is None:
             return ""
         view = self.devices.view()
-        now = view["connected_to"] or ""
         off = "" if view["writable"] else " disabled"
-        options = "".join(
-            f'<option value="{html.escape(d["nas"])}"{" selected" if d["nas"] == now else ""}>'
-            f'{html.escape(d["label"])}</option>'
-            for d in view["devices"]
-        )
-        if not now:  # several at once, from a policy written by hand
-            options = '<option value="" selected>Choose one</option>' + options
 
         def form(key: str, title: str, device: Dict[str, Any], buttons: str) -> str:
             nas = html.escape(str(device.get("nas", "")))
@@ -1563,14 +1799,16 @@ class PrivateLoginApp:
             return (
                 f'<details class="client"><summary>{title}</summary>'
                 f'<form class="device body" method="post" action="/settings" data-nas="{nas}">'
-                '<div class="row">'
+                + field(
+                    "name",
+                    "Name",
+                    device.get("name", ""),
+                    f'placeholder="{UNNAMED}" maxlength="{MAX_NAME_LENGTH}"',
+                )
+                + '<div class="row">'
                 + field("host", "Address", device.get("host", ""), 'spellcheck="false" required')
                 + field("port", "Port", device.get("port", 5001), 'min="1" max="65535" required')
                 + "</div>"
-                + field("username", "NAS account", device.get("username", ""), 'spellcheck="false"')
-                + field(
-                    "name", "Name", device.get("name", ""), 'placeholder="Its model" maxlength="40"'
-                )
                 + f'<div class="bar">{buttons}</div></form></details>'
             )
 
@@ -1580,7 +1818,7 @@ class PrivateLoginApp:
                 f'<button type="submit" class="primary"{off}>Save</button>'
                 f'<button type="button" data-action="certificate"{off}>Check certificate</button>'
             )
-            if not device["in_use"]:
+            if len(view["devices"]) > 1:
                 buttons += f'<button type="button" data-action="remove"{off}>Remove</button>'
             cards.append(
                 form(html.escape(device["nas"]), html.escape(device["label"]), device, buttons)
@@ -1603,11 +1841,8 @@ class PrivateLoginApp:
             )
         )
         return (
-            f'<div id="devices" class="narrow" data-csrf="{html.escape(session.csrf_token)}">'
+            f'<div id="devices" class="wide" data-csrf="{html.escape(session.csrf_token)}">'
             f"<h2>Synology devices</h2>{note}"
-            '<label for="device-choice">Connect to</label>'
-            f'<div class="row"><select id="device-choice" data-now="{html.escape(now)}"{off}>{options}</select>'
-            '<button id="device-connect" type="button" disabled>Connect</button></div>'
             + "".join(cards)
             + '<div id="device-msg" class="note" role="status" hidden></div></div>'
         )
@@ -1909,6 +2144,9 @@ class PrivateLoginApp:
     async def log_js(self, request: Request) -> Response:
         return Response(_LOG_JS, media_type="text/javascript")
 
+    async def account_js(self, request: Request) -> Response:
+        return Response(_ACCOUNT_JS, media_type="text/javascript")
+
     async def login_all_js(self, request: Request) -> Response:
         return Response(_LOGIN_ALL_JS, media_type="text/javascript")
 
@@ -1962,6 +2200,7 @@ class PrivateLoginApp:
                 Route("/static/passkey.js", self.js, methods=["GET"]),
                 Route("/static/dashboard.js", self.dashboard_js, methods=["GET"]),
                 Route("/static/log.js", self.log_js, methods=["GET"]),
+                Route("/static/account.js", self.account_js, methods=["GET"]),
                 Route("/static/login_all.js", self.login_all_js, methods=["GET"]),
                 Route("/static/settings.js", self.settings_js, methods=["GET"]),
                 Route("/static/devices.js", self.devices_js, methods=["GET"]),

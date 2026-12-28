@@ -2,8 +2,9 @@
 #
 # A NAS has an id, its key in settings.json ("nas1"), which the policy, the sessions
 # and the folder limits are keyed by and which never changes. What a person or an AI
-# client sees is its name: the one the owner typed (`name`), else the model the NAS
-# reported when somebody signed in (`model`, for example "DS923+"), else the id.
+# client sees is its name: the one the owner typed (`name`, which is "Synology" until
+# they type one), else, for a NAS listed before that was so, the model it reported when
+# somebody signed in (`model`, for example "DS923+"), else the id.
 # Both the name and the id are accepted wherever a NAS is named.
 
 import re
@@ -11,6 +12,9 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 from urllib.parse import urlsplit
 
 MAX_NAME_LENGTH = 40
+MAX_ACCOUNT_LENGTH = 256
+# What the owner reads for a NAS until they give it a name.
+UNNAMED = "Synology"
 # A name goes on pages, in the log and into tool answers, and a model or a host name
 # comes from the NAS, so only a short run of plain characters is ever kept.
 _NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 .+()_-]{0,38}[A-Za-z0-9+)])?")
@@ -23,6 +27,14 @@ def clean_name(value: Any) -> str:
         return ""
     text = value.strip()
     return text if _NAME.fullmatch(text) else ""
+
+
+def clean_account(value: Any) -> str:
+    """`value` as the name of a NAS account, or "" if it cannot be one."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if len(text) <= MAX_ACCOUNT_LENGTH and text.isprintable() else ""
 
 
 def _host(cfg: Mapping[str, Any]) -> str:

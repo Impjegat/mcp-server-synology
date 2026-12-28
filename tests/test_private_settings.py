@@ -40,6 +40,15 @@ OK = {"ok": True, "sid": "SID-FROM-WORKER", "synotoken": "TOK-FROM-WORKER"}
 PROOF = {"proof": "ok"}
 
 
+def folder(path, write=False, delete=False):
+    return {"path": path, "write": write, "delete": delete}
+
+
+ALICE_WRITES = {"folders": {"nas1": [folder("/docs", True), folder("/photos/2026")]}}
+BOB_WRITES = {"folders": {"nas1": [folder("/docs", True)]}}
+ALICE_CHANGE = "alice on Synology (nas1.example.test): /docs is now read and write (was read only)"
+
+
 class ConfirmingOwner(FakeOwner):
     """Stands in for the passkey: a confirmation is good only for the change it was
     begun for, and only with the credential {"proof": "ok"}."""
@@ -153,11 +162,12 @@ class TestPage:
         assert 'data-field="owner_idle_minutes" value="10"' in page
         assert 'data-field="owner_absolute_hours" value="1"' in page
         assert page.count('<details class="client"') == 2
-        assert "/docs\n/photos/2026</textarea>" in page
-        assert 'data-nas="nas2"' in page
-        assert page.count('data-kind="write"') == 2 and "checked" not in re.sub(
-            r'data-kind="(write|delete)">', "", page.split("<h2>Clients</h2>")[1]
-        )
+        clients = page.split("<h2>Clients</h2>")[1]
+        shown = re.findall(r'data-kind="path"[^>]* value="([^"]*)"', clients)
+        # Each folder in a field of its own, and an empty one in each list's template.
+        assert shown == ["/docs", "/photos/2026", "", "", "", ""]
+        assert clients.count('<div class="list" data-nas="nas2">') == 2
+        assert 'data-kind="write"' in clients and " checked" not in clients
         assert '<script src="/static/settings.js" defer></script>' in page
         assert "<title>Settings</title>" in page and 'name="csrf"' in page
 
@@ -165,9 +175,10 @@ class TestPage:
     async def test_a_client_with_write_access_shows_it_ticked(self, rig):
         async with rig.client() as http:
             await sign_in(http)
-            await save(http, await csrf(http), {"clients": {"alice": {"write": True}}})
+            await save(http, await csrf(http), {"clients": {"alice": ALICE_WRITES}})
             page = (await http.get("/settings")).text
-        assert re.search(r'<input type="checkbox" data-kind="write" checked>', page)
+        ticked = re.findall(r'data-kind="(\w+)" aria-label="([^"]+)" checked>', page)
+        assert ticked == [("write", "Write access to /docs")]
 
     @pytest.mark.asyncio
     async def test_a_read_only_policy_is_said_to_be_read_only(self, rig, monkeypatch):
@@ -215,7 +226,7 @@ class TestPage:
 class TestBegin:
     @pytest.mark.asyncio
     async def test_it_needs_origin_session_and_csrf_token(self, rig):
-        proposal = {"clients": {"alice": {"write": True}}}
+        proposal = {"clients": {"alice": ALICE_WRITES}}
         async with rig.client() as http:
             no_origin = await http.post(
                 "/api/settings/begin", json={"csrf": "x", "proposal": proposal}
@@ -236,7 +247,7 @@ class TestBegin:
             response = await http.post(
                 "/api/settings/begin",
                 headers={**JSON_HEADERS, "Authorization": "Bearer alice-token-value"},
-                json={"csrf": "x", "proposal": {"clients": {"alice": {"write": True}}}},
+                json={"csrf": "x", "proposal": {"clients": {"alice": ALICE_WRITES}}},
             )
         assert response.status_code == 401
 
@@ -245,9 +256,9 @@ class TestBegin:
         before = rig.path.read_bytes()
         async with rig.client() as http:
             await sign_in(http)
-            response = await begin(http, await csrf(http), {"clients": {"alice": {"write": True}}})
+            response = await begin(http, await csrf(http), {"clients": {"alice": ALICE_WRITES}})
         data = response.json()
-        assert data["ok"] and "alice: write access ON" in data["changes"]
+        assert data["ok"] and ALICE_CHANGE in data["changes"]
         assert data["state"].startswith("confirm-") and data["options"]["challenge"]
         assert rig.path.read_bytes() == before
         assert not WRITE_TOOLS & set(rig.broker.runtime.policy.clients["alice"].tools)
@@ -267,7 +278,7 @@ class TestBegin:
             token = await csrf(http)
             too_long = await begin(http, token, {"session": {"idle_minutes": 600}})
             shape = await begin(http, token, {"deny_paths": []})
-            client = await begin(http, token, {"clients": {"mallory": {"write": True}}})
+            client = await begin(http, token, {"clients": {"mallory": ALICE_WRITES}})
         for response in (too_long, shape, client):
             assert response.status_code == 400 and response.json()["ok"] is False
             assert response.json()["message"]
@@ -305,17 +316,17 @@ class TestCommit:
                 token,
                 {
                     "session": {"idle_minutes": 1, "absolute_hours": 0.25},
-                    "clients": {"alice": {"write": True, "folders": {"nas1": ["/docs"]}}},
+                    "clients": {"alice": {"folders": {"nas1": [folder("/docs", True)]}}},
                 },
             )
 
         assert done.status_code == 200 and done.json()["ok"] is True
-        assert "alice: write access ON" in done.json()["changes"]
+        assert ALICE_CHANGE in done.json()["changes"]
         alice = rig.broker.runtime.policy.clients["alice"]
         assert WRITE_TOOLS <= alice.tools and alice.folders["nas1"] == ("/docs",)
         assert rig.broker.runtime.policy.session.idle_seconds == 60
         saved = rig.policy_on_disk()
-        assert saved["clients"]["alice"]["folders"] == {"nas1": ["/docs"]}
+        assert saved["clients"]["alice"]["folders"] == {"nas1": [folder("/docs", True)]}
         assert saved["restricted_mode"] is False and rig.restricted == [False]
 
     @pytest.mark.asyncio
@@ -325,7 +336,7 @@ class TestCommit:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            begun = (await begin(http, token, {"clients": {"alice": {"write": True}}})).json()
+            begun = (await begin(http, token, {"clients": {"alice": ALICE_WRITES}})).json()
             refused = await commit(http, token, begun["state"], {"proof": "forged"})
             retry = await commit(http, token, begun["state"])
         assert refused.status_code == 401 and "not accepted" in refused.json()["message"]
@@ -337,7 +348,7 @@ class TestCommit:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            begun = (await begin(http, token, {"clients": {"alice": {"write": True}}})).json()
+            begun = (await begin(http, token, {"clients": {"alice": ALICE_WRITES}})).json()
             first = await commit(http, token, begun["state"])
             again = await commit(http, token, begun["state"])
         assert first.status_code == 200 and again.status_code == 401
@@ -347,11 +358,14 @@ class TestCommit:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            first = (await begin(http, token, {"clients": {"alice": {"write": True}}})).json()
-            second = (await begin(http, token, {"clients": {"bob": {"write": True}}})).json()
+            first = (await begin(http, token, {"clients": {"alice": ALICE_WRITES}})).json()
+            second = (await begin(http, token, {"clients": {"bob": BOB_WRITES}})).json()
             done = await commit(http, token, second["state"])
 
-        assert "bob: write access ON" in done.json()["changes"]
+        assert (
+            "bob on Synology (nas1.example.test): /docs added, read and write"
+            in done.json()["changes"]
+        )
         assert not any("alice" in line for line in done.json()["changes"])
         assert not WRITE_TOOLS & set(rig.broker.runtime.policy.clients["alice"].tools)
         assert WRITE_TOOLS <= rig.broker.runtime.policy.clients["bob"].tools
@@ -390,7 +404,7 @@ class TestCommit:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            begun = (await begin(http, token, {"clients": {"alice": {"write": True}}})).json()
+            begun = (await begin(http, token, {"clients": {"alice": ALICE_WRITES}})).json()
             no_origin = await http.post(
                 "/api/settings/commit",
                 json={"csrf": token, "state": begun["state"], "credential": PROOF},
@@ -440,7 +454,7 @@ class TestCommit:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            begun = (await begin(http, token, {"clients": {"alice": {"write": True}}})).json()
+            begun = (await begin(http, token, {"clients": {"alice": ALICE_WRITES}})).json()
             edited = rig.policy_on_disk()
             edited["deny_paths"] = ["/by-hand"]
             rig.path.write_text(json.dumps(edited), encoding="utf-8")
@@ -457,9 +471,11 @@ class TestCommit:
                 await sign_in(http)
                 token = await csrf(http)
                 await save(
-                    http, token, {"clients": {"alice": {"folders": {"nas1": ["/secret-folder"]}}}}
+                    http,
+                    token,
+                    {"clients": {"alice": {"folders": {"nas1": [folder("/secret-folder")]}}}},
                 )
-        assert "changed the broker's settings (1 change(s))" in caplog.text
+        assert "changed the broker's settings (3 change(s))" in caplog.text
         assert "secret-folder" not in caplog.text
 
     @pytest.mark.asyncio
@@ -468,7 +484,7 @@ class TestCommit:
         digest = rig.broker.runtime.policy.clients["alice"].token_sha256
         async with rig.client() as http:
             await sign_in(http)
-            await save(http, await csrf(http), {"clients": {"alice": {"write": True}}})
+            await save(http, await csrf(http), {"clients": {"alice": ALICE_WRITES}})
         assert rig.broker.runtime.policy.clients["alice"].token_sha256 == digest
         assert rig.broker.sessions.get("alice", "nas1", touch=False) is not None
 
