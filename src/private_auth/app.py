@@ -80,7 +80,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      sign-in ends. No new page; raised so the app offers Update Broker for it.
 #   7: File search works on DSM 7.3.2, with other NAS fixes taken from the original
 #      project. No new page; raised so the app offers Update Broker for it.
-PRIVATE_PAGE_LEVEL = 7
+#   8: A NAS is called by its model (DS923+) and the Clients page has one list per NAS.
+#      No new page; raised so the app offers Update Broker for it.
+PRIVATE_PAGE_LEVEL = 8
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -232,6 +234,8 @@ body.bare h1,body.bare nav{display:none}
 h1{font-size:1.15rem;margin:0 0 1rem}
 body.web h1{font-size:1.4rem}
 h2{font-size:.8rem;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:1.8rem 0 .2rem}
+h2.nas{font-size:1rem;letter-spacing:0;text-transform:none;color:var(--fg);margin:1.4rem 0 .3rem}
+h2.nas:first-child{margin-top:0}
 a{color:var(--accent)}
 nav{margin:0 0 1rem}
 nav a{margin-right:1rem}
@@ -253,7 +257,6 @@ th,td{text-align:left;padding:.5rem .4rem;border-bottom:1px solid var(--line);ve
 th{font-size:.8rem;color:var(--muted);font-weight:600}
 td.num{white-space:nowrap}
 td.sel,th.sel{width:2rem;padding-right:0}
-table.clients td:nth-child(4){white-space:nowrap}
 table.clients th.c,table.clients td.c{text-align:center}
 .sdot{display:inline-block;width:.8rem;height:.8rem;border-radius:50%;background:var(--muted);cursor:help;vertical-align:middle}
 .sdot.ok{background:var(--ok)}
@@ -315,6 +318,18 @@ _DASHBOARD_JS = """
         shown[i].dataset.client === row.client && shown[i].dataset.nas === row.nas);
       if(!same){location.reload();return;}
       data.rows.forEach((row, i) => paint(shown[i], row));
+      // The model is read just after the first sign-in, so the name can change here.
+      table.querySelectorAll('h2[data-nas]').forEach(h => {
+        const nas = data.nas[h.dataset.nas];
+        if(!nas) return;
+        h.textContent = nas.heading;
+        table.querySelectorAll('input.pair').forEach(box => {
+          if(box.dataset.nas === h.dataset.nas){
+            box.dataset.nasName = nas.name;
+            box.setAttribute('aria-label', 'Select ' + box.dataset.client + ' on ' + nas.name);
+          }
+        });
+      });
       table.dataset.signature = data.signature;
       const form = table.closest('form');
       if(form){form.dispatchEvent(new Event('change',{bubbles:true}));}
@@ -359,20 +374,25 @@ _LOGIN_ALL_JS = """
   const msg = document.getElementById('msg');
   const go = document.getElementById('go');
   const drop = document.getElementById('drop');
-  const all = document.getElementById('all');
+  const alls = Array.from(form.querySelectorAll('input.all'));
   const csrf = form.elements.csrf.value;
   let running = false;
-  const boxes = () => Array.from(form.querySelectorAll('input.pair'));
+  const boxes = (within) => Array.from((within || form).querySelectorAll('input.pair'));
   function say(text, bad){msg.textContent = text; msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;}
   function sync(){
-    const list = boxes(), on = list.filter(box => box.checked);
-    all.checked = on.length > 0 && on.length === list.length;
-    all.indeterminate = on.length > 0 && on.length < list.length;
+    const on = boxes().filter(box => box.checked);
+    // One box in the heading of each NAS's list, for that list.
+    alls.forEach(all => {
+      const list = boxes(all.closest('table')), ticked = list.filter(box => box.checked);
+      all.checked = ticked.length > 0 && ticked.length === list.length;
+      all.indeterminate = ticked.length > 0 && ticked.length < list.length;
+    });
     go.disabled = running || !on.some(box => box.dataset.state !== 'connected');
     drop.disabled = running || !on.some(box => box.dataset.state !== 'not connected');
   }
   form.addEventListener('change', (event)=>{
-    if(event.target === all){boxes().forEach(box => {box.checked = all.checked;});}
+    const all = event.target;
+    if(alls.includes(all)){boxes(all.closest('table')).forEach(box => {box.checked = all.checked;});}
     sync();
   });
   sync();
@@ -385,7 +405,7 @@ _LOGIN_ALL_JS = """
     running = true; sync();
     try{
       for(const box of todo){
-        const label = box.dataset.client + ' on ' + box.dataset.nas;
+        const label = box.dataset.client + ' on ' + box.dataset.nasName;
         say('Signing in ' + label + '...', false);
         let response, answer = {};
         try{
@@ -787,6 +807,7 @@ class PrivateLoginApp:
         session value is ever part of it."""
         now = self._wall_clock()
         rows: List[Dict[str, Any]] = []
+        labels = self.runtime.nas_labels()
         for client in self.runtime.policy.clients.values():
             status = self.runtime.sessions.status(client.name)
             grant_left = None if client.expires_at is None else int(client.expires_at - now)
@@ -828,6 +849,7 @@ class PrivateLoginApp:
                     {
                         "client": client.name,
                         "nas": nas,
+                        "nas_name": labels.get(nas, nas),
                         "state": state,
                         # What the dots show, and what they say when hovered over.
                         "state_dot": state_dot,
@@ -847,7 +869,22 @@ class PrivateLoginApp:
                         "grant_soon": grant_left is not None and grant_left <= GRANT_WARN_SECONDS,
                     }
                 )
-        return rows
+        # The page has one list per NAS, so the rows come in that order; the sort is
+        # stable, which keeps the clients in the policy's order within each.
+        return sorted(rows, key=lambda row: row["nas"])
+
+    def _nas_headings(self, rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+        """For each NAS in `rows`, by id: its name, and the heading of its client list,
+        which also says the account every client there signs in as."""
+        headings = {}
+        for row in rows:
+            account = self.login.account_for(row["nas"])
+            headings[row["nas"]] = {
+                "name": row["nas_name"],
+                "heading": f"{row['nas_name']}, "
+                + (f"account {account}" if account else "you type the account"),
+            }
+        return headings
 
     @staticmethod
     def _signature(rows: Sequence[Dict[str, Any]]) -> str:
@@ -990,23 +1027,23 @@ class PrivateLoginApp:
         notice = (
             None if progress and not running else _NOTICES.get(request.query_params.get("m", ""))
         )
-        rows = []
+        headings = self._nas_headings(snapshot)
+        lists: Dict[str, List[str]] = {nas: [] for nas in headings}
         needs_account = False
         for entry in snapshot:
             client = self.runtime.policy.clients[entry["client"]]
-            account = self.login.account_for(entry["nas"])
-            needs_account = needs_account or not account
-            name, nas_name = html.escape(entry["client"]), html.escape(entry["nas"])
+            needs_account = needs_account or not self.login.account_for(entry["nas"])
+            name, nas_id = html.escape(entry["client"]), html.escape(entry["nas"])
+            nas_name = html.escape(entry["nas_name"])
             roots = ", ".join(client.folders.get(entry["nas"], ())) or "none"
             box = (
-                f'<input type="checkbox" class="pair" data-client="{name}" data-nas="{nas_name}" '
-                f'data-state="{html.escape(entry["state"])}" '
+                f'<input type="checkbox" class="pair" data-client="{name}" data-nas="{nas_id}" '
+                f'data-state="{html.escape(entry["state"])}" data-nas-name="{nas_name}" '
                 f'aria-label="Select {name} on {nas_name}">'
             )
-            rows.append(
-                f'<tr data-client="{name}" data-nas="{nas_name}"><td class="sel">{box}</td>'
-                f"<td>{name}</td><td>{nas_name}</td>"
-                f"<td>{html.escape(account) if account else 'you type it'}</td>"
+            lists[entry["nas"]].append(
+                f'<tr data-client="{name}" data-nas="{nas_id}"><td class="sel">{box}</td>'
+                f"<td>{name}</td>"
                 f"<td>{len(client.allowed_tools())}</td><td>{html.escape(roots)}</td>"
                 f'<td class="c">{_dot("expiry", entry["grant_dot"], entry["grant_title"])}</td>'
                 f'<td class="c">{_dot("state", entry["state_dot"], entry["state_title"])}</td></tr>'
@@ -1016,6 +1053,16 @@ class PrivateLoginApp:
             '<input id="username" name="username" type="text" autocomplete="username">'
             if needs_account
             else ""
+        )
+        tables = "".join(
+            f'<h2 class="nas" data-nas="{html.escape(nas)}">{html.escape(headings[nas]["heading"])}</h2>'
+            '<table class="clients"><thead><tr><th class="sel">'
+            '<input type="checkbox" class="all" aria-label="Select all"></th>'
+            "<th>Client</th><th>Tools</th><th>Folders</th>"
+            '<th class="c">Expiry date</th><th class="c">State</th></tr></thead><tbody>'
+            + "".join(rows)
+            + "</tbody></table>"
+            for nas, rows in lists.items()
         )
         # A browser has no app around it, so it keeps a way to end the owner's session.
         end_session = (
@@ -1028,12 +1075,9 @@ class PrivateLoginApp:
             (_notice(notice) if notice else "")
             + '<form id="clients" method="post" action="/login-all" autocomplete="off">'
             + _hidden(session.csrf_token)
-            + f'<table id="rows" class="clients" data-signature="{html.escape(self._signature(snapshot))}">'
-            '<thead><tr><th class="sel"><input type="checkbox" id="all" aria-label="Select all"></th>'
-            "<th>Client</th><th>NAS</th><th>Account</th><th>Tools</th><th>Folders</th>"
-            '<th class="c">Expiry date</th><th class="c">State</th></tr></thead><tbody>'
-            + "".join(rows)
-            + "</tbody></table>"
+            + f'<div id="rows" data-signature="{html.escape(self._signature(snapshot))}">'
+            + tables
+            + "</div>"
             + '<div class="narrow">'
             + username_field
             + '<label for="password">NAS password</label>'
@@ -1082,7 +1126,7 @@ class PrivateLoginApp:
         roots = client.folders.get(pending.nas, ())
         facts = (
             '<dl class="facts">'
-            f"<dt>NAS</dt><dd>{html.escape(pending.nas)}</dd>"
+            f"<dt>NAS</dt><dd>{html.escape(self.runtime.nas_label(pending.nas))}</dd>"
             f"<dt>Account</dt><dd>{html.escape(account) if account else 'not set; you will type it'}</dd>"
             f"<dt>Requested by</dt><dd>{html.escape(client.name)}</dd>"
             f"<dt>Tools it may use</dt><dd>{len(client.allowed_tools())}</dd>"
@@ -1125,7 +1169,11 @@ class PrivateLoginApp:
         )
         form.clear()
         if outcome.ok:
-            logger.info("A private sign-in succeeded for %s on %s", pending.owner, pending.nas)
+            logger.info(
+                "A private sign-in succeeded for %s on %s",
+                pending.owner,
+                self.runtime.nas_label(pending.nas),
+            )
             return RedirectResponse("/?m=connected", status_code=303)
         logger.info("A private sign-in did not complete (%s)", outcome.code)
         if outcome.code == "request_withdrawn":
@@ -1209,7 +1257,13 @@ class PrivateLoginApp:
         if self._owner(request, touch=False) is None:
             return PlainTextResponse("Sign in first", status_code=401)
         rows = self._snapshot()
-        return JSONResponse({"rows": rows, "signature": self._signature(rows)})
+        return JSONResponse(
+            {
+                "rows": rows,
+                "nas": self._nas_headings(rows),
+                "signature": self._signature(rows),
+            }
+        )
 
     async def log_page(self, request: Request) -> Response:
         _, refusal = self._require_owner(request)
@@ -1291,7 +1345,9 @@ class PrivateLoginApp:
         )
         data.clear()
         if outcome.ok:
-            logger.info("A private sign-in succeeded for %s on %s", client_name, nas)
+            logger.info(
+                "A private sign-in succeeded for %s on %s", client_name, self.runtime.nas_label(nas)
+            )
         else:
             logger.info("A private sign-in did not complete (%s)", outcome.code)
         status = {"locked": 429, "in_progress": 409}.get(outcome.code, 200)
@@ -1356,7 +1412,7 @@ class PrivateLoginApp:
                 alias = html.escape(nas["alias"])
                 field = f"folders-{name}-{alias}"
                 parts.append(
-                    f'<label for="{field}">Folders on {alias}, one per line</label>'
+                    f'<label for="{field}">Folders on {html.escape(nas["label"])}, one per line</label>'
                     f'<textarea id="{field}" rows="4" data-nas="{alias}" spellcheck="false">'
                     f'{html.escape(chr(10).join(nas["roots"]))}</textarea>'
                 )

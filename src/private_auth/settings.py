@@ -101,6 +101,7 @@ def apply_proposal(
     proposal: Any,
     *,
     restricted_allows: Callable[[str], bool],
+    nas_label: Callable[[str], str] = str,
 ) -> Dict[str, Any]:
     """The policy document with `proposal` applied, as a new dict; `document` is not
     changed. Raises `SettingsError` for anything the page may not change.
@@ -147,7 +148,7 @@ def apply_proposal(
         for nas, roots in folders_in.items():
             if nas not in entry.get("nas", []):
                 raise SettingsError(f"{name}: a NAS that this client does not use was named")
-            cleaned = _clean_roots(f"{name} on {nas}", roots)
+            cleaned = _clean_roots(f"{name} on {nas_label(nas)}", roots)
             folders = entry.setdefault("folders", {})
             if cleaned:
                 folders[nas] = cleaned
@@ -189,9 +190,14 @@ def _roots_text(roots: Any) -> str:
     return ", ".join(roots) if roots else "none"
 
 
-def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> List[str]:
+def describe_changes(
+    old: Mapping[str, Any],
+    new: Mapping[str, Any],
+    nas_label: Callable[[str], str] = str,
+) -> List[str]:
     """Plain sentences for what differs between two policy documents, in the three
-    areas the page edits. Empty means there is nothing to save."""
+    areas the page edits. Empty means there is nothing to save. `nas_label` gives what
+    a NAS is called."""
     lines: List[str] = []
     defaults = SessionPolicy()
     old_session, new_session = old.get("session") or {}, new.get("session") or {}
@@ -209,7 +215,7 @@ def describe_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> List[str
             new_roots = (entry.get("folders") or {}).get(nas, [])
             if old_roots != new_roots:
                 lines.append(
-                    f"{name} on {nas}: folders {_roots_text(new_roots)} "
+                    f"{name} on {nas_label(nas)}: folders {_roots_text(new_roots)} "
                     f"(was {_roots_text(old_roots)})"
                 )
         for label, group in (("write access", WRITE_TOOLS), ("delete", DELETE_TOOLS)):
@@ -266,13 +272,18 @@ class SettingsService:
         """What the page shows: the live policy, not a re-read of the file."""
         policy = self._runtime.policy
         session = policy.session
+        labels = self._runtime.nas_labels()
         clients = []
         for client in policy.clients.values():
             clients.append(
                 {
                     "name": client.name,
                     "nas": [
-                        {"alias": nas, "roots": list(client.folders.get(nas, ()))}
+                        {
+                            "alias": nas,
+                            "label": labels[nas],
+                            "roots": list(client.folders.get(nas, ())),
+                        }
                         for nas in sorted(client.nas)
                     ],
                     "write": WRITE_TOOLS <= client.tools,
@@ -295,8 +306,11 @@ class SettingsService:
             base = self._store.read()
         except PolicyError as error:
             raise SettingsError(str(error)) from None
-        new = apply_proposal(base, proposal, restricted_allows=self._restricted_allows)
-        changes = describe_changes(base, new)
+        label = self._runtime.nas_label
+        new = apply_proposal(
+            base, proposal, restricted_allows=self._restricted_allows, nas_label=label
+        )
+        changes = describe_changes(base, new, label)
         if not changes:
             return Prepared("", [])
         if not self._store.writable():

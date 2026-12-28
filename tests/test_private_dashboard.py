@@ -247,7 +247,7 @@ class TestDashboardAdditions:
         assert page.count('class="pair"') == 3 and " checked" not in page
         assert '<button id="go" type="submit" class="primary" disabled>Sign in</button>' in page
         assert '<button id="drop" type="button" disabled>Disconnect</button>' in page
-        assert 'id="all"' in page and "Disconnect all" not in page
+        assert 'class="all"' in page and "Disconnect all" not in page
 
     @pytest.mark.asyncio
     async def test_the_page_has_the_signature_and_the_refresh_script(self, private):

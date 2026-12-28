@@ -9,10 +9,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
+
+from nas_names import clean_name
 
 # Setup logger
 logger = logging.getLogger("synology-mcp")
@@ -179,8 +182,16 @@ SETTINGS_JSON_EXAMPLE = """
 """
 
 
+# What a NAS is called (see nas_names.py). None is a credential.
+_IDENTITY_FIELDS = ("name", "model", "hostname")
+
+
 class SynologyConfig:
     """Configuration manager for Synology MCP Server."""
+
+    # Held while settings.json is read, changed and written back, so two changes made
+    # at once cannot lose one another.
+    _settings_lock = threading.Lock()
 
     def __init__(self, env_file: Optional[str] = None):
         """Initialize configuration from settings.json."""
@@ -488,6 +499,21 @@ class SynologyConfig:
             self.nas_configs[nas_name]["device_id"] = device_id
         return True
 
+    def save_nas_identity(self, nas_name: str, fields: Dict[str, str]) -> bool:
+        """Write what a NAS is called (`name`, `model`, `hostname`) into its entry in
+        settings.json, read fresh from disk so everything else in the file survives.
+        Never a credential, so broker mode may do it. Returns whether it was saved."""
+        if set(fields) - set(_IDENTITY_FIELDS):
+            raise ValueError("only a NAS's name, model and host name are saved here")
+        with self._settings_lock:
+            try:
+                data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                entry = data["synology"][nas_name]
+                entry.update(fields)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return False
+            return self._atomic_write_settings(data)
+
     def _load_settings(self):
         """Load all settings from XDG config directory (~/.config/synology-mcp/settings.json)."""
         self.nas_configs: Dict[str, Dict[str, Any]] = {}
@@ -520,6 +546,11 @@ class SynologyConfig:
                     port = nas_info.get("port", 5001)
                     username = nas_info.get("username", "")
                     broker_mode = self.auth_mode == AUTH_MODE_BROKER
+                    identity = {
+                        key: clean_name(nas_info.get(key))
+                        for key in _IDENTITY_FIELDS
+                        if clean_name(nas_info.get(key))
+                    }
                     if broker_mode:
                         # Endpoint metadata only. A credential here is a
                         # configuration error; record which field, never its
@@ -568,6 +599,7 @@ class SynologyConfig:
                             "username": username,
                             "verify_ssl": self.verify_ssl,
                             "note": nas_info.get("note", ""),
+                            **identity,
                         }
                         continue
 
@@ -579,6 +611,7 @@ class SynologyConfig:
                         "note": nas_info.get("note", ""),
                         "otp_code": otp_code,
                         "device_id": device_id,
+                        **identity,
                     }
 
                 # Load server settings (override env vars if present)

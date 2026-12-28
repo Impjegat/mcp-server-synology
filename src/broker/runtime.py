@@ -17,6 +17,7 @@ from auth import register_secret_source
 from broker.bridge import SessionBridge, SessionView
 from broker.policy import ClientPolicy, Policy
 from broker.sessions import LoginAttempt, SessionManager, SessionRecord
+from nas_names import nas_labels
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,13 @@ class BrokerRuntime:
         except KeyError:
             raise ValueError(f"No NAS named {nas!r} is configured") from None
 
+    def nas_labels(self) -> Dict[str, str]:
+        """What each NAS is called where a person reads it, by id."""
+        return nas_labels(self._nas_configs, unnamed="Synology NAS")
+
+    def nas_label(self, nas: str) -> str:
+        return self.nas_labels().get(nas, nas)
+
     # -- sessions ----------------------------------------------------------
 
     def install_login(
@@ -254,7 +262,9 @@ class BrokerRuntime:
             return bool(self._remote_logout(record.base_url, record.session_id, record.syno_token))
         except Exception:
             # Never log the exception: it may carry the session id.
-            logger.warning("Logging a session out on the NAS failed (%s)", record.nas)
+            logger.warning(
+                "Logging a session out on the NAS failed (%s)", self.nas_label(record.nas)
+            )
             return False
 
     def _logout_in_background(self, record: SessionRecord) -> None:
