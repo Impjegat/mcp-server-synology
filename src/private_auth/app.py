@@ -84,7 +84,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      project. No new page; raised so the app offers Update Broker for it.
 #   8: A NAS is called by its model (DS923+), the Clients page has one list per NAS, and
 #      the settings page chooses and manages the NAS units.
-PRIVATE_PAGE_LEVEL = 8
+#   9: A NAS's self-signed certificate can be approved whatever name it was issued for.
+#      No new page; raised so the app offers Update Broker for it.
+PRIVATE_PAGE_LEVEL = 9
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This

@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
 from nas_names import clean_name
+from utils.nas_tls import pin_for
 
 # Setup logger
 logger = logging.getLogger("synology-mcp")
@@ -226,10 +227,17 @@ class SynologyConfig:
         earlier value: the services, which read `verify_ssl` from here, would
         trust the configured CA bundle while the private login, which reads it
         from the entry, would use ordinary system trust. A NAS with a certificate of
-        its own (`ca_file`, one the owner approved on the private page) is verified
-        against that instead; both paths read it from the entry (`verify_for`)."""
+        its own (`certificate_sha256`, the one the owner approved on the private page, or a
+        `ca_file`) is verified against that instead; both paths read it from the entry (`verify_for`).
+        """
         for entry in self.nas_configs.values():
-            entry["verify_ssl"] = entry.get("ca_file") or self.verify_ssl
+            entry["verify_ssl"] = self._own_verify(entry)
+
+    def _own_verify(self, entry: Dict[str, Any]) -> Any:
+        """How the certificate of one NAS is verified, by what its entry says."""
+        if entry.get("certificate_sha256"):
+            return pin_for(entry["certificate_sha256"])
+        return entry.get("ca_file") or self.verify_ssl
 
     def verify_for(self, base_url: str) -> Any:
         """How to verify the certificate of the NAS at `base_url`."""
@@ -532,6 +540,11 @@ class SynologyConfig:
             for key in _IDENTITY_FIELDS
             if clean_name(nas_info.get(key))
         }
+        fingerprint = nas_info.get("certificate_sha256")
+        if fingerprint:
+            # Kept even if it is no fingerprint: every connection then fails, instead of
+            # falling back to another check than the owner chose.
+            extras["certificate_sha256"] = str(fingerprint)
         ca_file = nas_info.get("ca_file")
         if isinstance(ca_file, str) and ca_file.strip():
             # A bare name is a file beside settings.json. One that is missing is not
@@ -562,7 +575,7 @@ class SynologyConfig:
         not, nothing changed."""
         if self.auth_mode != AUTH_MODE_BROKER:
             raise ValueError("NAS units are changed this way in broker mode only")
-        allowed = {"host", "port", "username", "ca_file", *_IDENTITY_FIELDS}
+        allowed = {"host", "port", "username", "ca_file", "certificate_sha256", *_IDENTITY_FIELDS}
         if fields is not None and set(fields) - allowed:
             raise ValueError("a NAS entry has no such setting")
         with self._settings_lock:
@@ -594,7 +607,7 @@ class SynologyConfig:
                 self.nas_configs[nas_name] = {
                     "base_url": f"https://{info['host']}:{info.get('port', 5001)}",
                     "username": info.get("username", ""),
-                    "verify_ssl": extras.get("ca_file") or self.verify_ssl,
+                    "verify_ssl": self._own_verify(extras),
                     "note": info.get("note", ""),
                     **extras,
                 }

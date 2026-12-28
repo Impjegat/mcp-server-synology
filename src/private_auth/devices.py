@@ -8,23 +8,20 @@
 # An address decides where the NAS password is sent, so a new one is tried first, over
 # HTTPS and with nothing secret in the request. If its certificate is not trusted, the
 # owner is shown its fingerprint and may approve that one certificate for that one NAS;
-# from then on the NAS is verified against it. Nothing here turns verification off, and
-# an address the certificate was not issued for is refused.
+# from then on only a NAS with exactly that certificate is talked to there (`nas_tls`),
+# whatever name it was issued for. Nothing here turns verification off.
 #
 # settings.json holds the units and the policy file holds which one is in use, and each
 # action writes one of the two, except a removal: that takes the NAS out of the policy
 # first, so a failure in between leaves an unused unit and nothing worse.
 
 import copy
-import hashlib
-import os
 import re
 import ssl
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -37,6 +34,8 @@ from broker.runtime import BrokerRuntime
 from nas_names import clean_name
 from private_auth.discovery import Found, find
 from private_auth.settings import Prepared, SettingsError, digest_of, effective_tools
+from utils import nas_tls
+from utils.nas_tls import pin_for
 
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 _PROBE_SECONDS = 8
@@ -49,13 +48,12 @@ NOT_A_NAS = "not_a_nas"
 
 @dataclass(frozen=True)
 class Probe:
-    """What was found at an address. `pem` and the text about it are only there for a
-    certificate that is not trusted; `problem` says why it cannot be approved."""
+    """What was found at an address. The SHA-256 fingerprint and `about` are only there
+    for a certificate that is not trusted."""
 
     status: str
-    pem: str = ""
     fingerprint: str = ""
-    problem: str = ""
+    about: str = ""
 
 
 def _get(host: str, port: int, verify: Any) -> str:
@@ -63,7 +61,7 @@ def _get(host: str, port: int, verify: Any) -> str:
     DSM lists its sign-in API to anyone. The same library and the same checks as every
     later connection, so what works here works there."""
     try:
-        reply = requests.get(
+        reply = nas_tls.get(
             f"https://{host}:{port}/webapi/query.cgi",
             params={
                 "api": "SYNO.API.Info",
@@ -97,9 +95,20 @@ def _names_in(certificate: x509.Certificate) -> List[str]:
         return []
 
 
+def _about(certificate: x509.Certificate) -> str:
+    """What the owner should know of a certificate before approving it."""
+    said = []
+    names = _names_in(certificate)
+    if names:
+        said.append(f"It was issued for {', '.join(names)}.")
+    if certificate.not_valid_after_utc < datetime.now(timezone.utc):
+        said.append(f"It expired on {certificate.not_valid_after_utc:%d %B %Y}.")
+    return " ".join(said)
+
+
 def probe(host: str, port: int, verify: Any) -> Probe:
     """Try the address as it would be used. A certificate that `verify` does not trust is
-    fetched and tried as this NAS's own; it can be approved only if that works."""
+    fetched and tried as this NAS's own, by its fingerprint."""
     status = _get(host, port, verify)
     if status != UNTRUSTED:
         return Probe(status)
@@ -109,23 +118,11 @@ def probe(host: str, port: int, verify: Any) -> Probe:
     except (OSError, ValueError):
         return Probe(UNREACHABLE)
     digest = certificate.fingerprint(hashes.SHA256()).hex(":").upper()
-    handle, name = tempfile.mkstemp(suffix=".pem")
-    try:
-        with os.fdopen(handle, "w", encoding="ascii") as stream:
-            stream.write(pem)
-        status = _get(host, port, name)
-    finally:
-        os.unlink(name)
+    status = _get(host, port, pin_for(digest))
     if status == TRUSTED:
-        return Probe(UNTRUSTED, pem, digest)
-    if status != UNTRUSTED:
-        return Probe(status)
-    names = _names_in(certificate)
-    problem = "its certificate cannot be used: it was not issued for this address"
-    if names:
-        problem += f" (it is for {', '.join(names)})"
-    problem += ", or it has expired. Use the name in the certificate as the address, or renew it"
-    return Probe(UNTRUSTED, pem, digest, problem + " in DSM (Control Panel, Security, Certificate)")
+        return Probe(UNTRUSTED, digest, _about(certificate))
+    # A second certificate at the same address a moment later is not one to approve.
+    return Probe(UNREACHABLE if status == UNTRUSTED else status)
 
 
 @dataclass(frozen=True)
@@ -133,7 +130,7 @@ class _Pending:
     action: str
     nas: str
     fields: Dict[str, Any]
-    pem: str
+    fingerprint: str  # of the certificate to approve, or ""
     policy: Optional[Tuple[Dict[str, Any], Dict[str, Any]]]  # (new, what it was based on)
     changes: List[str]
     expires: float
@@ -156,7 +153,6 @@ class DeviceService:
         config: Any,
         store: PolicyStore,
         runtime: BrokerRuntime,
-        certificates: Path,
         *,
         prober: Callable[[str, int, Any], Probe] = probe,
         finder: Callable[[], List[Found]] = find,
@@ -165,8 +161,6 @@ class DeviceService:
         self._config = config
         self._store = store
         self._runtime = runtime
-        # Where approved certificates are kept: a folder beside settings.json.
-        self._certificates = Path(certificates)
         self._probe = prober
         self._find = finder
         self._finding = threading.Lock()
@@ -202,7 +196,7 @@ class DeviceService:
                     "port": port,
                     "username": cfg.get("username", ""),
                     "in_use": nas in in_use,
-                    "own_certificate": bool(cfg.get("ca_file")),
+                    "own_certificate": bool(cfg.get("ca_file") or cfg.get("certificate_sha256")),
                 }
             )
         return {
@@ -261,7 +255,7 @@ class DeviceService:
             return Prepared("", [])
         digest = digest_of(
             {
-                "device": [held.action, held.nas, held.fields, held.pem],
+                "device": [held.action, held.nas, held.fields, held.fingerprint],
                 "policy": held.policy[0] if held.policy else None,
             }
         )
@@ -295,7 +289,7 @@ class DeviceService:
             action,
             nas,
             parts.get("fields", {}),
-            parts.get("pem", ""),
+            parts.get("fingerprint", ""),
             parts.get("policy"),
             changes,
             self._clock() + self.PENDING_SECONDS,
@@ -405,8 +399,8 @@ class DeviceService:
         return {"host": host, "port": port, "username": account, "name": name or None}
 
     def _try_address(self, host: str, port: int, verify: Any) -> Tuple[str, List[str]]:
-        """The certificate to approve for an address ("" if none is needed) and what to
-        tell the owner about it. Refuses an address that cannot be used."""
+        """The fingerprint of the certificate to approve for an address ("" if none is
+        needed) and what to tell the owner about it. Refuses an address that cannot be used."""
         found = self._probe(host, port, verify)
         if found.status == UNREACHABLE:
             raise SettingsError(
@@ -416,21 +410,22 @@ class DeviceService:
             raise SettingsError(f"What answers at {host}, port {port}, is not a Synology NAS.")
         if found.status == TRUSTED:
             return "", []
-        if found.problem:
-            raise SettingsError(f"{host}: {found.problem}.")
-        return found.pem, [
-            "Trust this certificate for it, which nothing else vouches for. "
+        about = f" {found.about}" if found.about else ""
+        return found.fingerprint, [
+            f"Trust exactly this certificate for it, which nothing else vouches for.{about} "
             f"SHA-256 fingerprint: {found.fingerprint}"
         ]
 
     def _prepare_add(self, request: Dict[str, Any]) -> _Pending:
         fields = self._fields(request, None)
-        pem, about = self._try_address(fields["host"], fields["port"], self._config.verify_ssl)
+        fingerprint, about = self._try_address(
+            fields["host"], fields["port"], self._config.verify_ssl
+        )
         shown = fields["name"] or "Synology NAS"
         account = f", account {fields['username']}" if fields["username"] else ""
         changes = [f"Add {shown} at {fields['host']}, port {fields['port']}{account}", *about]
         fields = {key: value for key, value in fields.items() if value is not None}
-        return self._hold("add", self._free_id(), changes, fields=fields, pem=pem)
+        return self._hold("add", self._free_id(), changes, fields=fields, fingerprint=fingerprint)
 
     def _free_id(self) -> str:
         """The next "nasN" that neither file has ever heard of."""
@@ -448,31 +443,35 @@ class DeviceService:
         now = self._config.nas_configs[nas]
         label = self._runtime.nas_label(nas)
         fields = self._fields(request, nas)
-        changes, pem = [], ""
+        changes, fingerprint = [], ""
         moved = (fields["host"], fields["port"]) != _address(now)
         if moved:
-            pem, about = self._try_address(fields["host"], fields["port"], self._config.verify_ssl)
+            fingerprint, about = self._try_address(
+                fields["host"], fields["port"], self._config.verify_ssl
+            )
             changes += [f"{label}: address {fields['host']}, port {fields['port']}", *about]
             # Another address may be another NAS: it is asked again at the next sign-in.
-            fields.update(ca_file=None, model=None, hostname=None)
+            fields.update(ca_file=None, certificate_sha256=None, model=None, hostname=None)
         if fields["username"] != now.get("username", ""):
             changes.append(f"{label}: account {fields['username'] or 'typed at each sign-in'}")
         if changes and nas in self.in_use():
             changes.append(f"Sessions on {label} end")
         if (fields["name"] or "") != clean_name(now.get("name")):
             changes.append(f"{label}: called {fields['name'] or 'by its model'}")
-        return self._hold("edit", nas, changes, fields=fields, pem=pem)
+        return self._hold("edit", nas, changes, fields=fields, fingerprint=fingerprint)
 
     def _prepare_certificate(self, request: Dict[str, Any]) -> _Pending:
         """Look at the certificate again, for a NAS that has renewed its own."""
         nas = self._known(request)
         now = self._config.nas_configs[nas]
         host, port = _address(now)
-        pem, about = self._try_address(host, port, now.get("verify_ssl", True))
-        if not pem:
+        fingerprint, about = self._try_address(host, port, now.get("verify_ssl", True))
+        if not fingerprint:
             return self._hold("certificate", nas, [])
         label = self._runtime.nas_label(nas)
-        return self._hold("certificate", nas, [f"{label}: a new certificate", *about], pem=pem)
+        return self._hold(
+            "certificate", nas, [f"{label}: a new certificate", *about], fingerprint=fingerprint
+        )
 
     # -- applying ------------------------------------------------------------------
 
@@ -499,8 +498,8 @@ class DeviceService:
 
     def _apply_entry(self, held: _Pending) -> None:
         fields = dict(held.fields)
-        if held.pem:
-            fields["ca_file"] = self._keep_certificate(held.nas, held.pem)
+        if held.fingerprint:
+            fields.update(certificate_sha256=held.fingerprint, ca_file=None)
         before = self._config.nas_configs.get(held.nas)
         if not self._config.change_nas(held.nas, fields, new=held.action == "add"):
             raise SettingsError("settings.json could not be changed, so nothing was.")
@@ -509,19 +508,6 @@ class DeviceService:
             return
         if any(before.get(key) != after.get(key) for key in ("base_url", "username", "verify_ssl")):
             self._runtime.nas_changed(held.nas, before)
-
-    def _keep_certificate(self, nas: str, pem: str) -> str:
-        """Write an approved certificate beside settings.json. Its name has its digest, so
-        one in use is never overwritten. A certificate is public: it needs no secrecy."""
-        name = f"{nas}-{hashlib.sha256(pem.encode('ascii')).hexdigest()[:12]}.pem"
-        try:
-            self._certificates.mkdir(parents=True, exist_ok=True)
-            (self._certificates / name).write_text(pem, encoding="ascii")
-        except OSError:
-            raise SettingsError(
-                "The certificate could not be saved, so nothing was changed."
-            ) from None
-        return f"{self._certificates.name}/{name}"
 
 
 def _address(cfg: Dict[str, Any]) -> Tuple[str, int]:

@@ -367,17 +367,23 @@ _MODULES_THAT_CALL_THE_NAS = {
     "downloadstation/synology_downloadstation.py",
     "private_auth/devices.py",
 }
+# Passes the calls of the modules above on to `requests` with the arguments they gave, so
+# it is their `allow_redirects=False` that counts, and theirs are checked.
+_PASSES_ON = {"utils/nas_tls.py"}
 
 
 def _calls_to_the_nas(path):
-    """Every `requests.<verb>(...)` call and every `<session>.<verb>(..., verify=...)`
+    """Every `requests.<verb>(...)` or `nas_tls.<verb>(...)` call and every `<session>.<verb>(..., verify=...)`
     call (a request on a `Session` always says how to verify the certificate)."""
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
         if node.func.attr not in _HTTP_VERBS:
             continue
-        on_requests = isinstance(node.func.value, ast.Name) and node.func.value.id == "requests"
+        on_requests = isinstance(node.func.value, ast.Name) and node.func.value.id in {
+            "requests",
+            "nas_tls",
+        }
         says_verify = any(keyword.arg == "verify" for keyword in node.keywords)
         if on_requests or says_verify:
             yield node
@@ -389,8 +395,8 @@ def test_the_modules_that_call_the_nas_are_the_ones_this_test_covers():
         for path in SRC.rglob("*.py")
         if re.search(r"^\s*import requests\b", path.read_text(encoding="utf-8"), re.M)
     }
-    assert importing == _MODULES_THAT_CALL_THE_NAS
-    for relative in importing:
+    assert importing == _MODULES_THAT_CALL_THE_NAS | _PASSES_ON
+    for relative in _MODULES_THAT_CALL_THE_NAS:
         assert list(_calls_to_the_nas(SRC / relative)), relative
 
 
