@@ -183,7 +183,6 @@ class TestWhatIsShown:
             "NAS account",
             "Folders",
             "Expiry date",
-            "State",
         ]
         assert state["nas"]["nas1"] == {
             "name": "DS923+",
@@ -206,7 +205,7 @@ class TestWhatIsShown:
                 data={"csrf": token, "password": "p"},
             )
         assert "<dt>Device</dt><dd>DS923+</dd>" in page
-        assert "succeeded for alice on DS923+" in caplog.text
+        assert "You: Signed alice in to DS923+ as reader" in caplog.text
 
     @pytest.mark.asyncio
     async def test_a_completed_sign_in_is_what_teaches_the_model(self, broker):

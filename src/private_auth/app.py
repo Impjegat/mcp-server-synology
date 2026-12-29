@@ -21,7 +21,6 @@ import contextvars
 import datetime
 import html
 import json
-import logging
 import re
 import time
 import urllib.parse
@@ -52,12 +51,14 @@ from starlette.responses import (
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+import activity
+from activity import OWNER
 from broker.policy import GRANT_WARN_SECONDS
 from broker.runtime import BrokerRuntime
 from nas_names import MAX_ACCOUNT_LENGTH, MAX_NAME_LENGTH, UNNAMED, clean_account
 from private_auth.devices import DeviceService
 from private_auth.logbuffer import RingLogHandler
-from private_auth.login import LoginService
+from private_auth.login import LoginOutcome, LoginService
 from private_auth.owner import ADD_PASSKEY_BINDING
 from private_auth.security import (
     SECURITY_HEADERS,
@@ -73,8 +74,6 @@ from private_auth.settings import (
     access_text,
     client_folders,
 )
-
-logger = logging.getLogger("synology-private-login")
 
 MAX_FORM_BYTES = 8 * 1024
 MAX_JSON_BYTES = 64 * 1024
@@ -106,7 +105,10 @@ MAX_JSON_BYTES = 64 * 1024
 #  10: Every NAS is in use at once, each with its own tab on the Clients page; signing in
 #      is a window that takes one client at a time, each with its own NAS account; write
 #      and delete access are given per folder.
-PRIVATE_PAGE_LEVEL = 10
+#  11: The log says in plain words who did what, with each command folded away; Settings
+#      has a Devices and a Security tab, with each device's clients in its card; the
+#      Clients page shows a request to sign in as a bar and no longer has a State column.
+PRIVATE_PAGE_LEVEL = 11
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -275,9 +277,9 @@ form.inline{display:inline}
 form.narrow,.narrow{max-width:26rem}
 .wide{max-width:45rem}
 .bar{display:flex;gap:.5rem;margin-top:1rem}
-.row{display:flex;gap:.5rem}
-.row>div:first-child{flex:1}
-.row>div.port{width:6.5rem}
+.row{display:flex;flex-wrap:wrap;gap:0 .75rem}
+.row>div{flex:1 1 11rem}
+.row>div.port{flex:0 0 6.5rem}
 .found{display:grid;gap:.4rem;margin-top:.8rem}
 .found button{text-align:left}
 table{border-collapse:collapse;width:100%}
@@ -288,7 +290,11 @@ td.sel,th.sel{width:2rem;padding-right:0}
 .scroll{overflow-x:auto}
 table.clients{min-width:44rem}
 table.clients th.name{width:17%;font-size:inherit;color:inherit;font-weight:400}
-table.clients th.wide{width:45%}
+table.clients th.wide{width:53%}
+.account .on{color:var(--ok);font-weight:600}
+.request{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin-bottom:.6rem;padding:.5rem .5rem .5rem .9rem;border:1px solid var(--warn);border-radius:8px;background:var(--panel)}
+.request>span{flex:1 1 16rem;overflow-wrap:anywhere}
+.request>div{display:flex;gap:.5rem}
 table.clients th.c,table.clients td.c{text-align:center}
 .sdot{display:inline-block;width:.8rem;height:.8rem;border-radius:50%;background:var(--muted);cursor:help;vertical-align:middle}
 .sdot.ok{background:var(--ok)}
@@ -299,7 +305,7 @@ table.clients th.c,table.clients td.c{text-align:center}
 .facts{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1.2rem;margin:0 0 .6rem}
 .facts dt{color:var(--muted)}
 .facts dd{margin:0}
-.note{overflow-wrap:anywhere;margin:1rem 0 0;padding:.55rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:.9rem}
+.note{overflow-wrap:anywhere;white-space:pre-line;margin:1rem 0 0;padding:.55rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:.9rem}
 .note.error,.error{border-color:var(--bad);color:var(--bad)}
 body.bare .note{margin:.6rem 0 0}
 details.client{margin:.6rem 0 0;border:1px solid var(--line);border-radius:8px}
@@ -309,6 +315,8 @@ details.client>summary::before{content:"";width:.45rem;height:.45rem;border-righ
 details.client[open]>summary::before{transform:rotate(45deg)}
 details.client>summary:hover{background:var(--panel)}
 details.client .body{padding:0 1rem 1rem}
+details.client>summary .count{margin-left:auto;font-weight:400;color:var(--muted)}
+.device .bar{flex-wrap:wrap}
 ul.keys{list-style:none;margin:.6rem 0 0;padding:0}
 ul.keys li{padding:.45rem 0;border-bottom:1px solid var(--line)}
 .tabs{display:flex;gap:.25rem;margin-bottom:.5rem;border-bottom:1px solid var(--line);overflow-x:auto}
@@ -353,11 +361,60 @@ ol.steps li.now .mark{background:var(--accent);border-color:var(--accent);color:
 ol.steps li.done .mark{background:var(--ok);border-color:var(--ok);color:var(--bg)}
 ol.steps li.now::before,ol.steps li.done::before{background:var(--ok)!important}
 [hidden]{display:none!important}
-pre.log{margin:0;white-space:pre-wrap;word-break:break-word;font:.8rem/1.5 ui-monospace,Consolas,monospace;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:.7rem;max-height:75vh;overflow:auto}
+.head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0 1.2rem;margin:0 0 .6rem}
+.head h1{margin:0}
+.head label.check{min-height:2.75rem;margin:0;cursor:pointer}
+.log{max-height:calc(100vh - 8rem);overflow:auto}
+.log table{min-width:35rem;table-layout:fixed;border-collapse:separate;border-spacing:0}
+.log thead th{position:sticky;top:0;background:var(--bg);z-index:1}
+.log th:nth-child(1){width:12%}
+.log th:nth-child(2){width:20%}
+.log td{padding:.45rem .4rem;vertical-align:top;overflow-wrap:anywhere}
+.log td.time{color:var(--muted);font-variant-numeric:tabular-nums}
+.log td.what{padding-right:2.2rem}
+.log tr.problem td.what{color:var(--bad)}
+.log tr.day td{color:var(--muted);font-weight:600}
+.log:not(.all) tr.technical{display:none}
+.log summary{position:relative;margin-right:-1.8rem;padding-right:1.8rem;list-style:none;cursor:pointer;user-select:text;-webkit-user-select:text}
+.log summary::-webkit-details-marker{display:none}
+.log summary::after{content:"";position:absolute;right:.35rem;top:.45rem;width:.4rem;height:.4rem;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg)}
+.log details[open]>summary::after{top:.65rem;transform:rotate(225deg)}
+.log summary:hover{text-decoration:underline;text-underline-offset:3px}
+.log .under{padding:.25rem 0 .1rem;white-space:pre-wrap;font:.85rem/1.5 ui-monospace,Consolas,monospace;color:var(--muted)}
 """
 
-# Keeps the Clients page current: the dots for the state and the expiry date, the NAS
-# account, what each device is called and what a tick box may do. It asks /api/state
+# A row of tabs. The one looked at last is on show again when the page is loaded again.
+_TABS_JS = """
+function tabList(tabs, key, picked){
+  const panel = tab => document.getElementById(tab.getAttribute('aria-controls'));
+  function pick(tab, focus){
+    tabs.forEach(other => {
+      const on = other === tab;
+      other.setAttribute('aria-selected', on ? 'true' : 'false');
+      other.tabIndex = on ? 0 : -1;
+      panel(other).hidden = !on;
+    });
+    if(focus) tab.focus();
+    try{sessionStorage.setItem(key, tab.id);}catch(e){}
+    if(picked) picked(tab);
+  }
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => pick(tab));
+    tab.addEventListener('keydown', event => {
+      const to = {ArrowRight:i + 1, ArrowLeft:i - 1 + tabs.length, Home:0, End:tabs.length - 1}[event.key];
+      if(to === undefined) return;
+      event.preventDefault(); pick(tabs[to % tabs.length], true);
+    });
+  });
+  let last = null;
+  try{last = sessionStorage.getItem(key);}catch(e){}
+  const again = tabs.find(tab => tab.id === last);
+  if(again) pick(again);
+  return pick;
+}
+"""
+
+# Keeps the Clients page current: the dot for the expiry date, the NAS account, what each device is called and what a tick box may do. It asks /api/state
 # without touching the owner session's idle clock, so a window left open cannot keep the
 # owner signed in. A row or a device that appeared or went away reloads the page, but not
 # while the sign-in window is open; anything else is changed in place, so the ticks and
@@ -368,39 +425,15 @@ _DASHBOARD_JS = """
   if(!table) return;
   const tabs = Array.from(table.querySelectorAll('[role=tab]'));
   const panel = tab => document.getElementById(tab.getAttribute('aria-controls'));
-  function pick(tab, focus){
-    tabs.forEach(other => {
-      const on = other === tab;
-      other.setAttribute('aria-selected', on ? 'true' : 'false');
-      other.tabIndex = on ? 0 : -1;
-      panel(other).hidden = !on;
-    });
-    if(focus) tab.focus();
-    try{sessionStorage.setItem('device', tab.dataset.nas);}catch(e){}
-    table.dispatchEvent(new Event('change',{bubbles:true}));
-  }
-  tabs.forEach((tab, i) => {
-    tab.addEventListener('click', () => pick(tab));
-    tab.addEventListener('keydown', event => {
-      const to = {ArrowRight:i + 1, ArrowLeft:i - 1 + tabs.length, Home:0, End:tabs.length - 1}[event.key];
-      if(to === undefined) return;
-      event.preventDefault(); pick(tabs[to % tabs.length], true);
-    });
-  });
-  // The device looked at last, if the page was loaded again meanwhile.
-  try{
-    const last = tabs.find(tab => tab.dataset.nas === sessionStorage.getItem('device'));
-    if(last) pick(last);
-  }catch(e){}
+  tabList(tabs, 'device', () => table.dispatchEvent(new Event('change',{bubbles:true})));
   let busy = false;
   function paint(tr, row){
-    const state = tr.querySelector('.sdot.state'), expiry = tr.querySelector('.sdot.expiry');
+    const account = tr.querySelector('td.account > span'), expiry = tr.querySelector('.sdot.expiry');
     const box = tr.querySelector('input.pair');
-    state.className = 'sdot state ' + row.state_dot;
-    state.title = row.state_title; state.setAttribute('aria-label', row.state_title);
+    account.textContent = row.account_shown; account.className = row.state === 'connected' ? 'on' : 'muted';
+    account.title = row.account_title; account.setAttribute('aria-label', row.account_said);
     expiry.className = 'sdot expiry ' + row.grant_dot;
     expiry.title = row.grant_title; expiry.setAttribute('aria-label', row.grant_title);
-    tr.querySelector('td.account').textContent = row.account || 'Not set';
     box.dataset.state = row.state; box.dataset.account = row.account;
   }
   async function tick(force){
@@ -433,23 +466,92 @@ _DASHBOARD_JS = """
 })();
 """
 
+# The log's rows. New ones are added under the others and nothing that is there is written
+# again, so text that is being selected stays selected. A row is opened by a click on its
+# line, but not by the end of a selection made in it.
 _LOG_JS = """
 (function(){
   const box = document.getElementById('log');
   if(!box) return;
-  async function tick(){
-    if(document.hidden) return;
+  const rows = box.querySelector('tbody'), tech = document.getElementById('technical');
+  const KEEP = 400;
+  let last = 0, day = '', busy = false;
+  const selecting = () => {
+    const chosen = getSelection();
+    return !chosen.isCollapsed && chosen.containsNode(box, true);
+  };
+  function cell(tr, text, name){
+    const td = document.createElement('td');
+    td.textContent = text; if(name) td.className = name;
+    tr.append(td); return td;
+  }
+  function add(entry){
+    if(entry.day !== day){
+      // Not for the first row: the day matters once there is more than one.
+      if(day){
+        const line = document.createElement('tr'); line.className = 'day';
+        cell(line, entry.day).colSpan = 3; rows.append(line);
+      }
+      day = entry.day;
+    }
+    const tr = document.createElement('tr');
+    if(entry.technical) tr.className = 'technical';
+    if(entry.problem) tr.classList.add('problem');
+    cell(tr, entry.time, 'time').title = entry.day;
+    cell(tr, entry.who);
+    const what = cell(tr, entry.detail ? '' : entry.text, 'what');
+    if(entry.detail){
+      const fold = document.createElement('details'), line = document.createElement('summary');
+      const under = document.createElement('div');
+      line.textContent = entry.text; under.textContent = entry.detail; under.className = 'under';
+      fold.append(line, under); what.append(fold);
+    }
+    rows.append(tr);
+  }
+  function trim(){
+    if(selecting()) return;
+    ['tr.technical', 'tr:not(.technical):not(.day)'].forEach(kind => {
+      const all = rows.querySelectorAll(kind);
+      for(let i = 0; i < all.length - KEEP; i++) all[i].remove();
+    });
+  }
+  async function tick(force){
+    if(busy || (document.hidden && force !== true)) return;
+    busy = true;
     try{
-      const r = await fetch('/api/log',{credentials:'same-origin',cache:'no-store'});
+      const r = await fetch('/api/log?after=' + last,{credentials:'same-origin',cache:'no-store'});
       if(r.status===401){location.href='/?m=ended';return;}
       if(!r.ok) return;
-      const data = await r.json();
+      const entries = (await r.json()).entries;
+      if(!entries.length) return;
       const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-      box.textContent = data.lines.join('\\n');
-      if(atEnd) box.scrollTop = box.scrollHeight;
-    }catch(e){}
+      entries.forEach(add);
+      last = entries[entries.length - 1].id;
+      if(atEnd && !selecting()) box.scrollTop = box.scrollHeight;
+      trim();
+    }catch(e){}finally{busy = false;}
   }
-  box.scrollTop = box.scrollHeight;
+  rows.addEventListener('click', event => {
+    if(event.target.closest('summary') && selecting()) event.preventDefault();
+  });
+  // A copied row is one line of text, whatever the table is made of.
+  box.addEventListener('copy', event => {
+    const text = getSelection().toString().replace(/\\t\\s*\\n/g, '\\t').replace(/\\n{2,}/g, '\\n');
+    if(!text) return;
+    event.clipboardData.setData('text/plain', text.trim());
+    event.preventDefault();
+  });
+  function show(){
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+    box.classList.toggle('all', tech.checked);
+    if(atEnd) box.scrollTop = box.scrollHeight;
+  }
+  try{tech.checked = sessionStorage.getItem('technical') === 'yes';}catch(e){}
+  tech.addEventListener('change', () => {
+    try{sessionStorage.setItem('technical', tech.checked ? 'yes' : 'no');}catch(e){}
+    show();
+  });
+  show(); tick(true);
   setInterval(tick, 3000);
 })();
 """
@@ -501,7 +603,8 @@ _LOGIN_ALL_JS = """
   const account = accountChoice(form);
   const csrf = form.elements.csrf.value;
   const ENDED = 'Your passkey sign-in has ended. Reload this page and sign in again.';
-  let dropping = false;
+  const requests = document.getElementById('requests');
+  let dropping = false, asked = '';
   let queue = [], at = 0, sending = null, tried = false;
   const panel = () => page.querySelector('[role=tabpanel]:not([hidden])');
   const boxes = () => Array.from(panel().querySelectorAll('input.pair'));
@@ -517,12 +620,47 @@ _LOGIN_ALL_JS = """
     const on = boxes().filter(box => box.checked);
     go.disabled = dropping || !on.some(box => box.dataset.state !== 'connected');
     drop.disabled = dropping || !on.some(box => box.dataset.state !== 'not connected');
+    bars();
+  }
+  // A bar for each client that asks to sign in, on whichever device. Not while the window
+  // is open: a request is also what a sign-in started there looks like meanwhile.
+  function bars(){
+    if(dialog.open) return;
+    const waiting = Array.from(page.querySelectorAll('input.pair[data-state=waiting]'));
+    const place = box => box.closest('[role=tabpanel]').dataset.nasName;
+    const now = JSON.stringify(waiting.map(box => [box.dataset.client, box.dataset.nas, place(box)]));
+    if(now === asked) return;
+    asked = now; requests.textContent = '';
+    waiting.forEach(box => {
+      const bar = document.createElement('div'), text = document.createElement('span');
+      const who = document.createElement('b'), buttons = document.createElement('div');
+      const yes = document.createElement('button'), no = document.createElement('button');
+      bar.className = 'request'; who.textContent = box.dataset.client;
+      text.append(who, ' is asking to sign in to ' + place(box));
+      yes.type = no.type = 'button'; yes.className = 'primary';
+      yes.textContent = 'Sign in'; no.textContent = 'Dismiss';
+      yes.addEventListener('click', () => {
+        const tab = document.getElementById(box.closest('[role=tabpanel]').getAttribute('aria-labelledby'));
+        if(tab.getAttribute('aria-selected') !== 'true') tab.click();
+        start([box]);
+      });
+      no.addEventListener('click', async () => {
+        yes.disabled = no.disabled = true; say(msg, '');
+        try{
+          const r = await send('/pending/cancel', box);
+          if(r.status===401 || r.status===403) say(msg, ENDED);
+          else if(!r.ok && r.type !== 'opaqueredirect') say(msg, 'That request could not be dismissed.');
+          else box.dataset.state = 'not connected';
+        }catch(error){say(msg, 'The broker could not be reached.');}
+        yes.disabled = no.disabled = false; sync(); refresh();
+      });
+      buttons.append(yes, no); bar.append(text, buttons); requests.append(bar);
+    });
   }
   page.addEventListener('change', event => {
     if(event.target.classList.contains('all')) boxes().forEach(box => {box.checked = event.target.checked;});
     sync();
   });
-  sync();
   const refresh = () => document.dispatchEvent(new Event('clients:refresh'));
   function send(path, box){
     return fetch(path,{method:'POST', credentials:'same-origin', redirect:'manual',
@@ -559,12 +697,13 @@ _LOGIN_ALL_JS = """
     busy(false);
     (account.value() ? password : form.elements.username).focus();
   }
-  go.addEventListener('click', () => {
-    queue = boxes().filter(box => box.checked && box.dataset.state !== 'connected');
+  function start(wanted){
+    queue = wanted;
     if(!queue.length) return;
     queue.forEach(box => {box.dataset.before = box.dataset.state;});
     at = 0; say(msg, ''); dialog.showModal(); show();
-  });
+  }
+  go.addEventListener('click', () => start(boxes().filter(box => box.checked && box.dataset.state !== 'connected')));
   dialog.querySelectorAll('button.closes').forEach(button => button.addEventListener('click', () => dialog.close()));
   dialog.addEventListener('close', async () => {
     const box = queue[at], open = sending;
@@ -574,7 +713,7 @@ _LOGIN_ALL_JS = """
     if(box && (open || (tried && box.dataset.before === 'not connected'))){
       try{await send('/pending/cancel', box);}catch(error){}
     }
-    queue = []; at = 0; refresh();
+    queue = []; at = 0; sync(); refresh();
   });
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -632,155 +771,159 @@ _LOGIN_ALL_JS = """
     }catch(error){say(msg, 'The broker could not be reached.');}
     finally{dropping = false; sync(); refresh();}
   });
+  sync();
 })();
 """
 
-# Saves settings in two steps: the server checks the change and says what it would do
-# and asks for a passkey bound to exactly that change; only the passkey's answer lets
-# the server apply it. `askPasskey` is the helper that passkey.js defines.
+# The settings page. `changeWith` saves something in two steps: the server checks the
+# change, says what it would do and asks for a passkey bound to exactly that change; only
+# the passkey's answer lets the server apply it. `askPasskey` and `post` are helpers that
+# passkey.js defines, `tabList` is in tabs.js.
 _SETTINGS_JS = """
+const SETTINGS_ENDED = 'Your passkey sign-in has ended. Reload this page and sign in again.';
+function sayIn(note, lines, bad){
+  note.textContent = [].concat(lines).join('\\n');
+  note.className = 'note' + (bad ? ' error' : ''); note.hidden = false;
+  note.scrollIntoView({block:'nearest'});
+}
+async function changeWith(path, body, note, buttons, same){
+  const say = (lines, bad) => sayIn(note, lines, bad);
+  const off = buttons.filter(button => !button.disabled);
+  off.forEach(button => {button.disabled = true;});
+  const slow = setTimeout(() => say('Checking...', false), 400);
+  try{
+    const begun = await post(path + '/begin', body);
+    clearTimeout(slow);
+    if(begun.status===401 || (begun.status===403 && !begun.data.message)){say(SETTINGS_ENDED, true); return null;}
+    if(!begun.data.ok){say(begun.data.message || 'The change was not accepted.', true); return null;}
+    if(!begun.data.changes.length){say(same || 'Nothing has changed.', false); return null;}
+    say(['Confirm with your passkey to apply:'].concat(begun.data.changes.map(line=>'- ' + line)), false);
+    let credential;
+    try{ credential = await askPasskey(begun.data.options); }
+    catch(error){say('The passkey check was cancelled. Nothing was changed.', true); return null;}
+    const done = await post(path + '/commit', {csrf: body.csrf, state: begun.data.state, credential});
+    if(!done.data.ok){say(done.data.message || 'The change was not saved.', true); return null;}
+    say(['Saved and active now:'].concat(done.data.changes.map(line=>'- ' + line)), false);
+    return done.data;
+  }catch(error){say('The change could not be sent.', true); return null;}
+  finally{clearTimeout(slow); off.forEach(button => {button.disabled = false;});}
+}
 (function(){
+  const tabs = document.getElementById('settings-tabs');
+  if(tabs) tabList(Array.from(tabs.querySelectorAll('[role=tab]')), 'settings');
   const form = document.getElementById('settings');
   if(!form) return;
-  const msg = document.getElementById('msg');
-  const save = document.getElementById('save');
-  const csrf = form.elements.csrf.value;
-  function say(lines, bad){
-    msg.textContent = '';
-    (Array.isArray(lines) ? lines : [lines]).forEach((line, i)=>{
-      if(i) msg.appendChild(document.createElement('br'));
-      msg.appendChild(document.createTextNode(line));
-    });
-    msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;
-  }
-  // Deleting takes write access: ticking Delete ticks Write, unticking Write unticks Delete.
-  form.addEventListener('change', event => {
-    const box = event.target, row = box.closest('.folder');
-    if(!row) return;
-    if(box.dataset.kind === 'delete' && box.checked) row.querySelector('input[data-kind=write]').checked = true;
-    if(box.dataset.kind === 'write' && !box.checked) row.querySelector('input[data-kind=delete]').checked = false;
-  });
-  form.querySelectorAll('.list').forEach(list => {
-    const rows = list.querySelector('.folders'), blank = list.querySelector('template');
-    list.addEventListener('click', event => {
-      const button = event.target.closest('button');
-      if(!button) return;
-      if(button.dataset.action === 'add-folder'){
-        rows.append(blank.content.cloneNode(true));
-        rows.lastElementChild.querySelector('input[data-kind=path]').focus();
-      }else if(button.dataset.action === 'remove-folder'){
-        button.closest('.folder').remove();
-        list.querySelector('[data-action=add-folder]').focus();
-      }
-    });
-  });
-  function collect(){
+  form.addEventListener('submit', event => {
+    event.preventDefault();
     const session = {};
     form.querySelectorAll('input[data-field]').forEach(input=>{
       session[input.dataset.field] = input.value === '' ? null : Number(input.value);
     });
-    const clients = {};
-    form.querySelectorAll('details[data-client]').forEach(box=>{
-      const folders = {};
-      box.querySelectorAll('.list').forEach(list=>{
-        folders[list.dataset.nas] = Array.from(list.querySelectorAll('.folder[data-row]')).map(row=>({
-          path: row.querySelector('input[data-kind=path]').value,
-          write: row.querySelector('input[data-kind=write]').checked,
-          delete: row.querySelector('input[data-kind=delete]').checked}));
-      });
-      clients[box.dataset.client] = {folders: folders};
-    });
-    return {session, clients};
-  }
-  async function post(path, body){
-    const response = await fetch(path,{method:'POST', headers:{'Content-Type':'application/json'},
-      credentials:'same-origin', body: JSON.stringify(body)});
-    return {status: response.status, data: await response.json().catch(()=>({}))};
-  }
-  form.addEventListener('submit', async (event)=>{
-    event.preventDefault();
-    save.disabled = true;
-    try{
-      const begun = await post('/api/settings/begin', {csrf, proposal: collect()});
-      if(begun.status===401 || (begun.status===403 && !begun.data.message)){
-        say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;
-      }
-      if(!begun.data.ok){say(begun.data.message || 'The change was not accepted.', true); return;}
-      if(!begun.data.changes.length){say('Nothing has changed.', false); return;}
-      say(['Confirm with your passkey to apply:'].concat(begun.data.changes.map(line=>'- ' + line)), false);
-      let credential;
-      try{ credential = await askPasskey(begun.data.options); }
-      catch(error){say('The passkey check was cancelled. Nothing was changed.', true); return;}
-      const done = await post('/api/settings/commit', {csrf, state: begun.data.state, credential});
-      if(done.data.ok){say(['Saved and active now:'].concat(done.data.changes.map(line=>'- ' + line)), false);}
-      else{say(done.data.message || 'The change was not saved.', true);}
-    }catch(error){say('The change could not be sent.', true);}
-    finally{save.disabled = false;}
+    changeWith('/api/settings', {csrf: form.elements.csrf.value, proposal: {session}},
+      document.getElementById('msg'), [document.getElementById('save')]);
   });
 })();
 """
 
-# Adds a passkey in three steps: ask, prove a passkey the owner already has (a check
-# bound to "add a passkey" and good for nothing else), then let the device create the
-# new one. `askPasskey`, `b64` and `post` are the helpers that passkey.js defines.
+# The Devices tab: a card per device with its name, its address and its clients' folders,
+# all saved with one button and one passkey check.
 _DEVICES_JS = """
 (function(){
   const box = document.getElementById('devices');
   if(!box) return;
-  const msg = document.getElementById('device-msg');
   const csrf = box.dataset.csrf;
   const buttons = () => Array.from(box.querySelectorAll('button'));
-  function say(lines, bad){
-    msg.textContent = '';
-    (Array.isArray(lines) ? lines : [lines]).forEach((line, i)=>{
-      if(i) msg.appendChild(document.createElement('br'));
-      msg.appendChild(document.createTextNode(line));
-    });
-    msg.className = 'note' + (bad ? ' error' : ''); msg.hidden = false;
-    msg.scrollIntoView({block:'nearest'});
+  const noteOf = form => form.querySelector('.note');
+  const pathOf = row => row.querySelector('input[data-kind=path]').value.trim();
+  const rowsOf = part => Array.from(part.querySelectorAll('.folder[data-row]'));
+  function count(client){
+    const n = rowsOf(client).filter(pathOf).length;
+    client.querySelector('.count').textContent = n === 1 ? '1 folder' : n + ' folders';
   }
-  // The same two steps as the other settings: say what it would do, then a passkey for
-  // exactly that.
-  async function run(change, next){
-    const off = buttons().filter(button => !button.disabled);
-    off.forEach(button => {button.disabled = true;});
-    try{
-      if(change.action !== 'remove') say('Checking...', false);
-      const begun = await post('/api/devices/begin', {csrf, change});
-      if(begun.status===401 || (begun.status===403 && !begun.data.message)){
-        say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;
-      }
-      if(!begun.data.ok){say(begun.data.message || 'The change was not accepted.', true); return;}
-      if(!begun.data.changes.length){
-        say(change.action === 'certificate' ? 'The certificate is trusted. Nothing to change.' : 'Nothing has changed.', false);
-        return;
-      }
-      say(['Confirm with your passkey to apply:'].concat(begun.data.changes.map(line=>'- ' + line)), false);
-      let credential;
-      try{ credential = await askPasskey(begun.data.options); }
-      catch(error){say('The passkey check was cancelled. Nothing was changed.', true); return;}
-      const done = await post('/api/devices/commit', {csrf, state: begun.data.state, credential});
-      if(!done.data.ok){say(done.data.message || 'The change was not saved.', true); return;}
-      location.href = next;
-    }catch(error){say('The change could not be sent.', true);}
-    finally{off.forEach(button => {button.disabled = false;});}
-  }
+  box.addEventListener('input', event => {
+    const client = event.target.closest('details[data-client]');
+    if(client) count(client);
+  });
+  // Deleting takes write access: ticking Delete ticks Write, unticking Write unticks Delete.
+  box.addEventListener('change', event => {
+    const tick = event.target, row = tick.closest('.folder');
+    if(!row) return;
+    if(tick.dataset.kind === 'delete' && tick.checked) row.querySelector('input[data-kind=write]').checked = true;
+    if(tick.dataset.kind === 'write' && !tick.checked) row.querySelector('input[data-kind=delete]').checked = false;
+  });
+  box.addEventListener('click', event => {
+    const button = event.target.closest('button[data-action]'), list = button && button.closest('.list');
+    if(!list) return;
+    if(button.dataset.action === 'add-folder'){
+      const rows = list.querySelector('.folders');
+      rows.append(list.querySelector('template').content.cloneNode(true));
+      rows.lastElementChild.querySelector('input[data-kind=path]').focus();
+    }else if(button.dataset.action === 'remove-folder'){
+      button.closest('.folder').remove();
+      list.querySelector('[data-action=add-folder]').focus();
+      count(list.closest('details[data-client]'));
+    }
+  });
   function typed(form){
     const of = kind => form.querySelector('input[data-kind=' + kind + ']').value;
     return {host:of('host'), port:Number(of('port')), name:of('name')};
   }
+  function foldersIn(form){
+    const clients = {};
+    form.querySelectorAll('details[data-client]').forEach(client => {
+      clients[client.dataset.client] = rowsOf(client).filter(pathOf).map(row => ({
+        path: pathOf(row),
+        write: row.querySelector('input[data-kind=write]').checked,
+        delete: row.querySelector('input[data-kind=delete]').checked}));
+    });
+    return clients;
+  }
+  async function save(form){
+    const nas = form.dataset.nas, clients = foldersIn(form);
+    const place = form.querySelector('input[data-kind=host]');
+    let done;
+    if(place && !place.disabled){
+      const change = Object.assign({action:'edit', nas, clients}, typed(form));
+      done = await changeWith('/api/devices', {csrf, change}, noteOf(form), buttons());
+    }else{
+      // Where the devices themselves cannot be changed, the folders still can.
+      const each = Object.entries(clients).map(([name, list]) => [name, {folders:{[nas]:list}}]);
+      const proposal = {clients: Object.fromEntries(each)};
+      done = await changeWith('/api/settings', {csrf, proposal}, noteOf(form), buttons());
+    }
+    if(!done) return;
+    if(done.names) box.querySelectorAll('[data-name-of]').forEach(text => {
+      text.textContent = done.names[text.dataset.nameOf] || text.textContent;
+    });
+    rowsOf(form).filter(row => !pathOf(row)).forEach(row => row.remove());
+  }
+  async function act(form, change){
+    const same = change.action === 'certificate' ? 'The certificate is trusted. Nothing to change.' : '';
+    if(await changeWith('/api/devices', {csrf, change}, noteOf(form), buttons(), same)) location.reload();
+  }
+  box.querySelectorAll('form.device').forEach(form => {
+    const nas = form.dataset.nas;
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if(nas) save(form); else act(form, Object.assign({action:'add'}, typed(form)));
+    });
+    form.querySelectorAll('.bar button[data-action]').forEach(button => {
+      button.addEventListener('click', () => act(form, {action:button.dataset.action, nas}));
+    });
+  });
   // Fills the Add form in; nothing is added until the owner presses Add.
   const search = document.getElementById('device-find');
-  search.addEventListener('click', async ()=>{
-    const form = search.closest('form');
+  if(search) search.addEventListener('click', async ()=>{
+    const form = search.closest('form'), note = noteOf(form);
+    const say = (text, bad) => sayIn(note, text, bad);
     form.querySelectorAll('.found').forEach(old => old.remove());
     search.disabled = true; say('Searching...', false);
     try{
       const reply = await post('/api/devices/find', {csrf});
-      if(reply.status===401){say('Your passkey sign-in has ended. Reload this page and sign in again.', true); return;}
+      if(reply.status===401){say(SETTINGS_ENDED, true); return;}
       if(!reply.data.ok){say(reply.data.message || 'The search did not work.', true); return;}
       if(!reply.data.found.length){say('No Synology NAS answered. Type its address instead.', false); return;}
-      msg.hidden = true;
+      note.hidden = true;
       const list = document.createElement('div'); list.className = 'found';
       reply.data.found.forEach(nas=>{
         const pick = document.createElement('button');
@@ -797,19 +940,12 @@ _DEVICES_JS = """
     }catch(error){say('The search could not be sent.', true);}
     finally{search.disabled = false;}
   });
-  box.querySelectorAll('form.device').forEach(form=>{
-    const nas = form.dataset.nas;
-    form.addEventListener('submit', event=>{
-      event.preventDefault();
-      run(Object.assign(nas ? {action:'edit', nas} : {action:'add'}, typed(form)), '/settings');
-    });
-    form.querySelectorAll('button[data-action]').forEach(button=>{
-      button.addEventListener('click', ()=>run({action:button.dataset.action, nas}, '/settings'));
-    });
-  });
 })();
 """
 
+# Adds a passkey in three steps: ask, prove a passkey the owner already has (a check
+# bound to "add a passkey" and good for nothing else), then let the device create the
+# new one. `askPasskey`, `b64` and `post` are the helpers that passkey.js defines.
 _PASSKEYS_JS = """
 (function(){
   const form = document.getElementById('passkeys');
@@ -954,16 +1090,21 @@ def _page(
     nav: bool = False,
     refresh_to: Optional[str] = None,
     bare: bool = False,
+    aside: str = "",
 ) -> HTMLResponse:
     """A page. `title` is both the tab's title and the heading: the app reads it to know
     what it is showing. Inside the app (`_embedded`) there is no navigation, because the
-    app has its own; `bare` leaves out the heading too, for a page that is one button."""
+    app has its own; `bare` leaves out the heading too, for a page that is one button.
+    `aside` is put beside the heading."""
     # `refresh_to` is a fixed path of ours, never a value taken from the request.
     refresh = f'<meta http-equiv="refresh" content="3;url={refresh_to}">' if refresh_to else ""
     embedded = _embedded.get()
     classes = "embedded" if embedded else "web"
     if bare:
         classes += " bare"
+    heading = f"<h1>{html.escape(title)}</h1>"
+    if aside:
+        heading = f'<div class="head">{heading}{aside}</div>'
     script_tags = "".join(
         f'<script src="/static/{name}" defer></script>' for name in ("passkey.js", *scripts)
     )
@@ -972,7 +1113,7 @@ def _page(
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'{refresh}<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css">'
         f"{script_tags}</head>"
-        f'<body class="{classes}"><h1>{html.escape(title)}</h1>'
+        f'<body class="{classes}">{heading}'
         f"{_NAV if nav and not embedded else ''}{body}</body></html>",
         status_code=status,
     )
@@ -1040,7 +1181,7 @@ def _folder_list(nas: Mapping[str, Any]) -> str:
     return (
         f'<div class="list" data-nas="{html.escape(nas["alias"])}"><div class="scroll">'
         '<div class="folders"><div class="folder head" aria-hidden="true">'
-        f'<span>Folder on {html.escape(nas["label"])}</span><span class="tick">Write</span>'
+        '<span>Folder</span><span class="tick">Write</span>'
         f'<span class="tick">Delete</span><span class="gap"></span></div>{rows}</div></div>'
         '<button type="button" data-action="add-folder">Add folder</button>'
         f"<template>{_folder_row()}</template></div>"
@@ -1188,26 +1329,26 @@ class PrivateLoginApp:
                     grant_dot, grant_title = "warn", grant_text[:1].upper() + grant_text[1:]
                 else:
                     grant_dot, grant_title = "ok", grant_text[:1].upper() + grant_text[1:]
+                account = self.login.account_for(client.name, nas)
                 if state == "connected":
-                    state_dot = "ok"
-                    state_title = f"Connected. Session ends in {_span(absolute_left)}."
-                elif state == "waiting":
-                    state_dot, state_title = (
-                        "warn",
-                        "Waiting for you: this client asked to sign in.",
-                    )
+                    shown = said = account or "Signed in"
+                    title = f"Signed in. Session ends in {_span(absolute_left)}."
                 else:
-                    state_dot, state_title = "", "Not connected: this client has no NAS session."
+                    shown, said = "\u2013", "Not signed in"
+                    title = said
                 rows.append(
                     {
                         "client": client.name,
                         "nas": nas,
                         "nas_name": labels.get(nas, nas),
-                        "account": self.login.account_for(client.name, nas),
+                        # The account to offer at a sign-in, whether signed in or not.
+                        "account": account,
                         "state": state,
-                        # What the dots show, and what they say when hovered over.
-                        "state_dot": state_dot,
-                        "state_title": state_title,
+                        # The account's cell: only what a client is signed in as now.
+                        "account_shown": shown,
+                        "account_said": said,
+                        "account_title": title,
+                        # What the dot shows, and what it says when hovered over.
                         "grant_dot": grant_dot,
                         "grant_title": grant_title,
                         # The sentence the table shows for it. It carries the idle clock,
@@ -1386,7 +1527,7 @@ class PrivateLoginApp:
         for entry in snapshot:
             client = self.runtime.policy.clients[entry["client"]]
             name, nas_id = html.escape(entry["client"]), html.escape(entry["nas"])
-            account = html.escape(entry["account"])
+            account, on = html.escape(entry["account"]), entry["state"] == "connected"
             box = (
                 f'<input type="checkbox" class="pair" data-client="{name}" data-nas="{nas_id}" '
                 f'data-state="{html.escape(entry["state"])}" data-account="{account}" '
@@ -1395,10 +1536,12 @@ class PrivateLoginApp:
             lists[entry["nas"]].append(
                 f'<tr data-client="{name}" data-nas="{nas_id}"><td class="sel">{box}</td>'
                 f'<th scope="row" class="name">{name}</th>'
-                f'<td class="account">{account or "Not set"}</td>'
+                f'<td class="c account"><span class="{"on" if on else "muted"}" '
+                f'title="{html.escape(entry["account_title"])}" '
+                f'aria-label="{html.escape(entry["account_said"])}">'
+                f'{html.escape(entry["account_shown"])}</span></td>'
                 f"<td>{_folder_cards(client_folders(client, entry['nas']))}</td>"
-                f'<td class="c">{_dot("expiry", entry["grant_dot"], entry["grant_title"])}</td>'
-                f'<td class="c">{_dot("state", entry["state_dot"], entry["state_title"])}</td></tr>'
+                f'<td class="c">{_dot("expiry", entry["grant_dot"], entry["grant_title"])}</td></tr>'
             )
         tabs, panels = [], []
         for number, (nas, device) in enumerate(devices.items()):
@@ -1412,9 +1555,9 @@ class PrivateLoginApp:
             table = (
                 '<div class="scroll"><table class="clients"><thead><tr><th scope="col" class="sel">'
                 '<input type="checkbox" class="all" aria-label="Select all"></th>'
-                '<th scope="col">Client</th><th scope="col">NAS account</th>'
+                '<th scope="col">Client</th><th scope="col" class="c">NAS account</th>'
                 '<th scope="col" class="wide">Folders</th>'
-                '<th scope="col" class="c">Expiry date</th><th scope="col" class="c">State</th>'
+                '<th scope="col" class="c">Expiry date</th>'
                 f"</tr></thead><tbody>{''.join(lists[nas])}</tbody></table></div>"
                 if lists[nas]
                 else '<p class="muted">No client uses this device yet. Give one a folder on it '
@@ -1434,7 +1577,8 @@ class PrivateLoginApp:
             '<button type="submit">End this session</button></form>'
         )
         body = (
-            (_notice(notice) if notice else "") + '<div id="clients">'
+            (_notice(notice) if notice else "")
+            + '<div id="clients"><div id="requests" role="status"></div>'
             f'<div id="rows" data-signature="{html.escape(self._signature(snapshot))}">'
             f'<div class="tabs" role="tablist" aria-label="Synology devices">{"".join(tabs)}</div>'
             + "".join(panels)
@@ -1460,7 +1604,7 @@ class PrivateLoginApp:
         return _page(
             "Clients",
             body,
-            scripts=("account.js", "login_all.js", "dashboard.js"),
+            scripts=("tabs.js", "account.js", "login_all.js", "dashboard.js"),
             nav=True,
             refresh_to="/?m=progress" if running else None,
         )
@@ -1527,14 +1671,9 @@ class PrivateLoginApp:
             pending, password=form.get("password", ""), otp=form.get("otp"), username=account
         )
         form.clear()
+        self._note_sign_in(pending.owner, pending.nas, account, outcome)
         if outcome.ok:
-            logger.info(
-                "A private sign-in succeeded for %s on %s",
-                pending.owner,
-                self.runtime.nas_label(pending.nas),
-            )
             return RedirectResponse("/?m=connected", status_code=303)
-        logger.info("A private sign-in did not complete (%s)", outcome.code)
         if outcome.code == "request_withdrawn":
             # Cancelled, expired or disconnected while the worker ran: the page for
             # that request is gone, so go back to the start.
@@ -1548,6 +1687,19 @@ class PrivateLoginApp:
         status = {"locked": 429}.get(outcome.code, 200)
         return self._render_login(request_id, session, (outcome.message, True), status, account)
 
+    def _note_sign_in(self, client: str, nas: str, account: str, outcome: LoginOutcome) -> None:
+        """Add a sign-in, or why there was none, to the owner's log."""
+        label = self.runtime.nas_label(nas)
+        if outcome.ok:
+            account = account or self.login.account_for(client, nas)
+            activity.record(OWNER, f"Signed {client} in to {label} as {account}")
+        elif outcome.code == "request_withdrawn":
+            activity.record(OWNER, f"Cancelled signing {client} in to {label}")
+        elif outcome.code != "in_progress":  # that one gets a line when it ends
+            text = f"Signing {client} in to {label} did not work: {outcome.message}"
+            detail = f"sign-in code: {outcome.code}"
+            activity.record(OWNER, text, detail=detail, problem=True)
+
     async def _pair_action(self, request: Request, action: str) -> Response:
         _, form, refusal = await self._authorized_form(request)
         if refusal is not None:
@@ -1556,13 +1708,16 @@ class PrivateLoginApp:
         client = self.runtime.policy.clients.get(client_name)
         if client is None or nas not in client.nas:
             return PlainTextResponse("Not found", status_code=404)
+        label = self.runtime.nas_label(nas)
         if action == "new":
             pending = self.runtime.sessions.begin_pending(client_name, nas)
             return RedirectResponse(f"/login/{pending.request_id}", status_code=303)
         if action == "cancel":
-            self.runtime.sessions.cancel_pending(client_name, nas)
+            if self.runtime.sessions.cancel_pending(client_name, nas):
+                activity.record(OWNER, f"Cancelled the request to sign {client_name} in to {label}")
             return RedirectResponse("/?m=cancelled", status_code=303)
-        self.runtime.revoke(client_name, nas)
+        if self.runtime.revoke(client_name, nas):
+            activity.record(OWNER, f"Disconnected {client_name} from {label}")
         return RedirectResponse("/?m=disconnected", status_code=303)
 
     async def pending_new(self, request: Request) -> Response:
@@ -1579,6 +1734,7 @@ class PrivateLoginApp:
         if refusal is not None:
             return refusal
         self.sessions.end(request.cookies.get(self.cookie_name))
+        activity.record(OWNER, "Signed out of this app")
         response = RedirectResponse("/", status_code=303)
         response.delete_cookie(
             self.cookie_name, path="/", secure=self.secure_cookies, httponly=True, samesite="strict"
@@ -1591,6 +1747,7 @@ class PrivateLoginApp:
             return refusal
         for name in list(self.runtime.policy.clients):
             self.runtime.revoke(name)
+        activity.record(OWNER, "Disconnected every client")
         return RedirectResponse("/?m=all_disconnected", status_code=303)
 
     # -- status, for the page and for the desktop app ------------------------
@@ -1630,9 +1787,16 @@ class PrivateLoginApp:
             return refusal
         if self.log_buffer is None:
             return _page("Log", _notice("This broker keeps no log to show here."), nav=True)
-        lines = html.escape("\n".join(self.log_buffer.lines()))
-        body = f'<pre id="log" class="log">{lines}</pre>'
-        return _page("Log", body, scripts=("log.js",), nav=True)
+        body = (
+            '<div id="log" class="log" tabindex="0"><table><thead><tr><th scope="col">Time</th>'
+            '<th scope="col">Who</th><th scope="col">What happened</th></tr></thead>'
+            "<tbody></tbody></table></div>"
+        )
+        tick = (
+            '<label class="check"><input id="technical" type="checkbox" autocomplete="off">'
+            "Show technical lines</label>"
+        )
+        return _page("Log", body, scripts=("log.js",), nav=True, aside=tick)
 
     async def api_log(self, request: Request) -> Response:
         if self._owner(request, touch=False) is None:
@@ -1641,7 +1805,9 @@ class PrivateLoginApp:
             # Signed in, but there is no log to show: not a sign-in problem, so not 401
             # (the page's script sends a 401 back to the sign-in page).
             return PlainTextResponse("This broker keeps no log", status_code=404)
-        return JSONResponse({"lines": self.log_buffer.lines()})
+        after = request.query_params.get("after", "")
+        known = int(after) if re.fullmatch(r"[0-9]{1,15}", after) else 0
+        return JSONResponse({"entries": self.log_buffer.entries(known)})
 
     # -- sign in several clients at once -------------------------------------
 
@@ -1703,12 +1869,8 @@ class PrivateLoginApp:
             username=username if isinstance(username, str) else None,
         )
         data.clear()
-        if outcome.ok:
-            logger.info(
-                "A private sign-in succeeded for %s on %s", client_name, self.runtime.nas_label(nas)
-            )
-        else:
-            logger.info("A private sign-in did not complete (%s)", outcome.code)
+        account = clean_account(username) if isinstance(username, str) else ""
+        self._note_sign_in(client_name, nas, account, outcome)
         status = {"locked": 429, "in_progress": 409}.get(outcome.code, 200)
         return JSONResponse(
             {"ok": outcome.ok, "code": outcome.code, "message": outcome.message}, status_code=status
@@ -1737,57 +1899,61 @@ class PrivateLoginApp:
                 f'data-field="{field}" value="{_number_text(view[field])}">'
             )
 
-        parts: List[str] = []
-        if not self.settings.writable():
-            parts.append(
-                _notice(
-                    "The policy file is read-only here, so changes cannot be saved from this "
-                    "page.",
-                    True,
-                )
+        note = (
+            ""
+            if self.settings.writable()
+            else _notice(
+                "The policy file is read-only here, so changes cannot be saved from this page.",
+                True,
             )
-        parts.append(self._devices_section(session))
-        parts.append(
-            f'<form id="settings" class="wide" method="post" action="/settings">{_hidden(session.csrf_token)}'
         )
-        parts.append('<div class="narrow"><h2>This app</h2>')
-        parts.append(number("Sign out when unused for (minutes)", "owner_idle_minutes", "1"))
-        parts.append(number("Sign out after (hours)", "owner_absolute_hours", "0.5"))
-        parts.append("<h2>NAS sessions</h2>")
-        parts.append(number("End when unused for (minutes)", "idle_minutes", "1"))
-        parts.append(number("End after (hours)", "absolute_hours", "0.5"))
-        parts.append("</div><h2>Clients</h2>")
-        for client in view["clients"]:
-            name = html.escape(client["name"])
-            parts.append(
-                f'<details class="client" data-client="{name}"><summary>{name}</summary><div class="body">'
+        security = (
+            f'<form id="settings" class="narrow" method="post" action="/settings">'
+            f"{_hidden(session.csrf_token)}<h2>This app</h2>"
+            + number("Sign out when unused for (minutes)", "owner_idle_minutes", "1")
+            + number("Sign out after (hours)", "owner_absolute_hours", "0.5")
+            + "<h2>NAS sessions</h2>"
+            + number("End when unused for (minutes)", "idle_minutes", "1")
+            + number("End after (hours)", "absolute_hours", "0.5")
+            + '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div>'
+            '<div id="msg" class="note" role="status" hidden></div></form>'
+            + self._passkeys_section(session)
+        )
+        tabs, panels = [], []
+        for name, title, content in (
+            ("devices", "Devices", self._devices_section(session, view["clients"])),
+            ("security", "Security", security),
+        ):
+            shown = not tabs
+            tabs.append(
+                f'<button type="button" role="tab" id="tab-{name}" aria-controls="panel-{name}" '
+                f'aria-selected="{"true" if shown else "false"}" tabindex="{0 if shown else -1}">'
+                f"{title}</button>"
             )
-            parts += [_folder_list(nas) for nas in client["nas"]]
-            parts.append("</div></details>")
-        parts.append(
-            '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div></form>'
-        )
-        parts.append('<div id="msg" class="note" role="status" hidden></div>')
-        parts.append(self._passkeys_section(session))
+            panels.append(
+                f'<div role="tabpanel" id="panel-{name}" aria-labelledby="tab-{name}"'
+                f"{'' if shown else ' hidden'}>{content}</div>"
+            )
         return _page(
             "Settings",
-            "".join(parts),
-            scripts=("settings.js", "devices.js", "passkeys.js"),
+            f'{note}<div id="settings-tabs" class="tabs" role="tablist" aria-label="Settings">'
+            f"{''.join(tabs)}</div>{''.join(panels)}",
+            scripts=("tabs.js", "settings.js", "devices.js", "passkeys.js"),
             nav=True,
         )
 
-    def _devices_section(self, session: OwnerSession) -> str:
-        """The NAS units in use, each with what can be changed about it, and the form that
-        adds one."""
-        if self.devices is None:
-            return ""
-        view = self.devices.view()
+    def _devices_section(self, session: OwnerSession, clients: Sequence[Dict[str, Any]]) -> str:
+        """A card for each NAS in use, with what can be changed about it and the folders
+        each client may reach there, and the form that adds one."""
+        if self.devices is not None:
+            view = self.devices.view()
+        else:  # only the folders can be changed then
+            names = self.runtime.nas_labels().items()
+            view = {"devices": [{"nas": n, "label": t} for n, t in names], "writable": False}
         off = "" if view["writable"] else " disabled"
 
-        def form(key: str, title: str, device: Dict[str, Any], buttons: str) -> str:
-            nas = html.escape(str(device.get("nas", "")))
-
-            def field(kind: str, label: str, value: Any, extra: str = "") -> str:
+        def fields(key: str, device: Dict[str, Any]) -> str:
+            def field(kind: str, label: str, value: Any, extra: str) -> str:
                 return (
                     f'<div{" class=port" if kind == "port" else ""}>'
                     f'<label for="device-{key}-{kind}">{label}</label>'
@@ -1796,55 +1962,61 @@ class PrivateLoginApp:
                     f'value="{html.escape(str(value))}" autocomplete="off" {extra}{off}></div>'
                 )
 
+            name = f'placeholder="{UNNAMED}" maxlength="{MAX_NAME_LENGTH}"'
             return (
-                f'<details class="client"><summary>{title}</summary>'
-                f'<form class="device body" method="post" action="/settings" data-nas="{nas}">'
-                + field(
-                    "name",
-                    "Name",
-                    device.get("name", ""),
-                    f'placeholder="{UNNAMED}" maxlength="{MAX_NAME_LENGTH}"',
-                )
-                + '<div class="row">'
+                '<div class="row">'
+                + field("name", "Name", device.get("name", ""), name)
                 + field("host", "Address", device.get("host", ""), 'spellcheck="false" required')
                 + field("port", "Port", device.get("port", 5001), 'min="1" max="65535" required')
                 + "</div>"
-                + f'<div class="bar">{buttons}</div></form></details>'
+            )
+
+        def card(nas: str, title: str, inside: str, buttons: str, opened: bool) -> str:
+            return (
+                f'<details class="client"{" open" if opened else ""}><summary>{title}</summary>'
+                f'<form class="device body" method="post" action="/settings" data-nas="{nas}">'
+                f'{inside}<div class="bar">{buttons}</div>'
+                '<div class="note" role="status" hidden></div></form></details>'
+            )
+
+        def folders(client: Dict[str, Any], nas: str) -> str:
+            name = html.escape(client["name"])
+            there = next(entry for entry in client["nas"] if entry["alias"] == nas)
+            number = len(there["folders"])
+            return (
+                f'<details class="client" data-client="{name}"><summary>{name}<span class="count">'
+                f"{number} folder{'' if number == 1 else 's'}</span></summary>"
+                f'<div class="body">{_folder_list(there)}</div></details>'
             )
 
         cards = []
         for device in view["devices"]:
-            buttons = (
-                f'<button type="submit" class="primary"{off}>Save</button>'
-                f'<button type="button" data-action="certificate"{off}>Check certificate</button>'
-            )
-            if len(view["devices"]) > 1:
-                buttons += f'<button type="button" data-action="remove"{off}>Remove</button>'
-            cards.append(
-                form(html.escape(device["nas"]), html.escape(device["label"]), device, buttons)
-            )
-        cards.append(
-            form(
-                "new",
-                "Add a device",
-                {},
+            nas = html.escape(device["nas"])
+            called = f'<span data-name-of="{nas}">{html.escape(device["label"])}</span>'
+            inside = fields(nas, device) if self.devices is not None else ""
+            inside += f"<h2>Clients on {called}</h2>"
+            inside += "".join(folders(client, device["nas"]) for client in clients)
+            buttons = '<button type="submit" class="primary">Save</button>'
+            if self.devices is not None:
+                buttons += f'<button type="button" data-action="certificate"{off}>Check certificate</button>'
+            if len(view["devices"]) > 1 and self.devices is not None:
+                buttons += f'<button type="button" data-action="remove"{off}>Remove device</button>'
+            cards.append(card(nas, called, inside, buttons, not cards))
+        note = ""
+        if self.devices is not None:
+            add = (
                 f'<button type="submit" class="primary"{off}>Add</button>'
-                f'<button id="device-find" type="button"{off}>Find on my network</button>',
+                f'<button id="device-find" type="button"{off}>Find on my network</button>'
             )
-        )
-        note = (
-            ""
-            if view["writable"]
-            else _notice(
-                "settings.json or the policy file is read-only here, so devices can be looked "
-                "at but not changed."
-            )
-        )
+            cards.append(card("", "Add a device", fields("new", {}), add, False))
+            if not view["writable"] and self.settings is not None and self.settings.writable():
+                note = _notice(
+                    "settings.json is read-only here, so a device's name and address cannot be "
+                    "changed. Its clients' folders can."
+                )
         return (
             f'<div id="devices" class="wide" data-csrf="{html.escape(session.csrf_token)}">'
-            f"<h2>Synology devices</h2>{note}"
-            + "".join(cards)
-            + '<div id="device-msg" class="note" role="status" hidden></div></div>'
+            f"{note}{''.join(cards)}</div>"
         )
 
     def _passkeys_section(self, session: OwnerSession) -> str:
@@ -1884,7 +2056,8 @@ class PrivateLoginApp:
         return await self._begin_change(request, self.devices, "change")
 
     async def devices_commit(self, request: Request) -> Response:
-        return await self._commit_change(request, self.devices)
+        # What the devices are called now, for the page to show without loading again.
+        return await self._commit_change(request, self.devices, self.runtime.nas_labels)
 
     async def devices_find(self, request: Request) -> Response:
         """Look for Synology units on the local network, for the Add form. It changes
@@ -1934,7 +2107,10 @@ class PrivateLoginApp:
         )
 
     async def _commit_change(
-        self, request: Request, service: Union[SettingsService, DeviceService, None]
+        self,
+        request: Request,
+        service: Union[SettingsService, DeviceService, None],
+        names: Callable[[], Mapping[str, str]] = dict,
     ) -> Response:
         """Apply the change the passkey just confirmed.
 
@@ -1958,12 +2134,15 @@ class PrivateLoginApp:
         if not digest:
             self.auth_limiter.record(address)
             return JSONResponse({"ok": False, "message": "That passkey was not accepted."}, 401)
+        title = service.title_of(digest)
         try:
             changes = await asyncio.to_thread(service.commit, digest)
         except SettingsError as error:
+            text = f"A change to the settings was not saved: {error}"
+            activity.record(OWNER, text, problem=True)
             return JSONResponse({"ok": False, "message": str(error)}, 409)
-        logger.info("The owner changed the broker's settings (%d change(s))", len(changes))
-        return JSONResponse({"ok": True, "changes": changes})
+        activity.record(OWNER, title, detail="\n".join(changes))
+        return JSONResponse({"ok": True, "changes": changes, "names": dict(names())})
 
     # -- adding a passkey ----------------------------------------------------
 
@@ -2045,7 +2224,7 @@ class PrivateLoginApp:
                 },
                 400,
             )
-        logger.info("The owner added a passkey")
+        activity.record(OWNER, "Added a passkey", detail=label)
         return JSONResponse({"ok": True, "label": label})
 
     # -- passkey ceremonies --------------------------------------------------
@@ -2077,8 +2256,10 @@ class PrivateLoginApp:
             or not self.owner.finish_authentication(state, credential)
         ):
             self.auth_limiter.record(address)
+            activity.record(OWNER, "A passkey sign-in to this app was not accepted", problem=True)
             return JSONResponse({"ok": False}, status_code=401)
         self.auth_limiter.reset(address)
+        activity.record(OWNER, "Signed in to this app with your passkey")
         token, _ = self.sessions.create()
         response = JSONResponse({"ok": True})
         self._set_session_cookie(response, token)
@@ -2128,6 +2309,7 @@ class PrivateLoginApp:
             or not self.owner.finish_enrollment(state, credential, label)
         ):
             return JSONResponse({"ok": False}, status_code=403)
+        activity.record(OWNER, "Added a passkey with the code from the broker's computer")
         return JSONResponse({"ok": True})
 
     # -- static --------------------------------------------------------------
@@ -2140,6 +2322,9 @@ class PrivateLoginApp:
 
     async def dashboard_js(self, request: Request) -> Response:
         return Response(_DASHBOARD_JS, media_type="text/javascript")
+
+    async def tabs_js(self, request: Request) -> Response:
+        return Response(_TABS_JS, media_type="text/javascript")
 
     async def log_js(self, request: Request) -> Response:
         return Response(_LOG_JS, media_type="text/javascript")
@@ -2198,6 +2383,7 @@ class PrivateLoginApp:
                 Route("/enroll/finish", self.enroll_finish, methods=post),
                 Route("/static/app.css", self.css, methods=["GET"]),
                 Route("/static/passkey.js", self.js, methods=["GET"]),
+                Route("/static/tabs.js", self.tabs_js, methods=["GET"]),
                 Route("/static/dashboard.js", self.dashboard_js, methods=["GET"]),
                 Route("/static/log.js", self.log_js, methods=["GET"]),
                 Route("/static/account.js", self.account_js, methods=["GET"]),

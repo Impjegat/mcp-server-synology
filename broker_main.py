@@ -304,7 +304,7 @@ def serve(args: argparse.Namespace) -> int:
     # The table itself, not its names now: the owner can add a NAS while this runs.
     store = PolicyStore(policy_path, known_nas=config.nas_configs, known_tools=known_tools)
     settings = SettingsService(store, runtime, registry._is_tool_allowed)
-    devices = DeviceService(config, store, runtime)
+    devices = DeviceService(config, store, runtime, settings=settings)
     learner = IdentityLearner(config.nas_configs, config.save_nas_identity)
     private_server = (
         _start_private_login(

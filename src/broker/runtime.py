@@ -6,18 +6,22 @@
 # see or use another's, and the manager stays the only authority over when a
 # session starts and ends.
 
+import asyncio
 import logging
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import mcp.types as types
+from mcp.shared.exceptions import MCPError
 
+import activity
 from auth import register_secret_source
 from broker.bridge import SessionBridge, SessionView
 from broker.policy import ClientPolicy, Policy
 from broker.sessions import LoginAttempt, SessionManager, SessionRecord
-from nas_names import UNNAMED, nas_labels
+from nas_names import UNNAMED, nas_labels, resolve_nas
+from tool_catalog import title_for
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +195,49 @@ class BrokerRuntime:
         return await self.executor_for(client_id)._list_tools()
 
     async def call_tool(self, client_id: str, name: str, arguments: dict) -> types.CallToolResult:
-        return await self.executor_for(client_id)._call_tool(name, arguments)
+        """Run one call of a client and add what came of it to the owner's log."""
+        executor = self.executor_for(client_id)
+        # Before the call: it may be the one that ends a session.
+        device = self._device_of(client_id, arguments)
+
+        def note(text: str, problem: bool) -> None:
+            try:
+                detail = activity.command(name, arguments)
+                activity.record(client_id, text, detail=detail, problem=problem)
+            except Exception as error:
+                # What the call did is done: it is not to fail because of the log.
+                logger.warning("A call is missing from the log (%s)", type(error).__name__)
+
+        try:
+            result = await executor._call_tool(name, arguments)
+        except MCPError:
+            note("Asked for a tool that does not exist", True)
+            raise
+        except asyncio.CancelledError:
+            note(f'"{title_for(name) or name[:80]}" was stopped before it finished', True)
+            raise
+        said = next((c.text for c in result.content if isinstance(c, types.TextContent)), "")
+        note(*activity.outcome(name, device, bool(result.is_error), said))
+        return result
+
+    def _device_of(self, client_id: str, arguments: Mapping[str, Any]) -> str:
+        """What the NAS that a call is for is called, or "" if that is not clear. Only for
+        the log: which NAS is really used is decided where the call is run."""
+        client = self.policy.clients[client_id]
+        configs = dict(self._nas_configs)
+        given, url = arguments.get("nas_name"), arguments.get("base_url")
+        found: Optional[str] = None
+        if given:
+            found = resolve_nas(configs, given, client.nas)
+        elif isinstance(url, str) and url:
+            wanted = url.rstrip("/").casefold()
+            matches = (n for n in client.nas if configs.get(n, {}).get("base_url") == wanted)
+            found = next(matches, None)
+        else:
+            open_on = [nas for nas in self.sessions.status(client_id) if nas in client.nas]
+            only = open_on or list(client.nas)
+            found = only[0] if len(only) == 1 else None
+        return self.nas_label(found) if found else ""
 
     def bridge_for(self, client_id: str) -> SessionBridge:
         return _ClientBridge(self, self.policy.clients[client_id])

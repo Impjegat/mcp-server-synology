@@ -494,7 +494,7 @@ class TestTheNewPasskey:
                     http, token, make["state"], world.second.create(make["options"]), "My-Laptop"
                 )
 
-        assert "The owner added a passkey" in caplog.text
+        assert "You: Added a passkey" in caplog.text
         assert "My-Laptop" not in caplog.text
         assert make["state"] not in caplog.text
 
@@ -639,3 +639,5 @@ ROUTES_AT_LEVEL[8] = _LEVEL_1_ROUTES | {
 ROUTES_AT_LEVEL[9] = ROUTES_AT_LEVEL[8]
 # Level 10: tabs, the sign-in window with an account per client, access per folder.
 ROUTES_AT_LEVEL[10] = ROUTES_AT_LEVEL[9] | {"GET /static/account.js"}
+# Level 11: the log in plain words, tabs in Settings, requests as bars on the Clients page.
+ROUTES_AT_LEVEL[11] = ROUTES_AT_LEVEL[10] | {"GET /static/tabs.js"}

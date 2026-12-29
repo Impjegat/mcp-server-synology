@@ -365,9 +365,9 @@ class SettingsService:
             "restricted_mode": policy.restricted_mode,
         }
 
-    def prepare(self, proposal: Any) -> Prepared:
-        """Check `proposal` and hold it for the passkey confirmation. An empty digest
-        means it changes nothing. Nothing is written yet."""
+    def work_out(self, proposal: Any) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+        """The policy with `proposal` applied, checked; the policy it was based on; and
+        what differs. Raises `SettingsError` if it cannot be."""
         try:
             base = self._store.read()
         except PolicyError as error:
@@ -382,7 +382,7 @@ class SettingsService:
         )
         changes = describe_changes(base, new, label)
         if not changes:
-            return Prepared("", [])
+            return base, base, []
         if not self._store.writable():
             raise SettingsError(
                 "The policy file is read-only here, so settings cannot be saved from this page."
@@ -391,6 +391,14 @@ class SettingsService:
             self._store.validate(new)
         except PolicyError as error:
             raise SettingsError(str(error)) from None
+        return new, base, changes
+
+    def prepare(self, proposal: Any) -> Prepared:
+        """Check `proposal` and hold it for the passkey confirmation. An empty digest
+        means it changes nothing. Nothing is written yet."""
+        new, base, changes = self.work_out(proposal)
+        if not changes:
+            return Prepared("", [])
         digest = digest_of(new)
         with self._lock:
             now = self._clock()
@@ -399,6 +407,14 @@ class SettingsService:
                 del self._pending[next(iter(self._pending))]
             self._pending[digest] = (new, base, changes, now + self.PENDING_SECONDS)
         return Prepared(digest, changes)
+
+    def title_of(self, digest: str) -> str:
+        """What the owner's log calls the change `digest` names."""
+        with self._lock:
+            held = self._pending.get(digest)
+        # Only the folders come with the clients; the rest is on the Security tab.
+        folders = held is not None and held[0].get("clients") != held[1].get("clients")
+        return "Changed the clients' folders" if folders else "Changed the security settings"
 
     def commit(self, digest: str) -> List[str]:
         """Save and apply the change `digest` names, after the passkey confirmed it.
