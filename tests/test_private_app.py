@@ -432,11 +432,11 @@ class TestDashboard:
             page = (await http.get("/")).text
 
         rows = re.findall(
-            r'<tr data-client="(\w+)" data-nas="(\w+)">.*?sdot state[ a-z]*" role="img" title="([^"]+)"',
+            r'<tr data-client="(\w+)" data-nas="(\w+)">.*?<td class="c account"><span class="muted" title="([^"]+)"',
             page,
             flags=re.S,
         )
-        none = "Not connected: this client has no NAS session."
+        none = "Not signed in"
         assert rows == [("alice", "nas1", none), ("bob", "nas1", none), ("bob", "nas2", none)]
 
     @pytest.mark.asyncio
@@ -449,8 +449,7 @@ class TestDashboard:
 
         assert 'data-client="alice" data-nas="nas1" data-state="connected"' in page
         assert 'data-client="bob" data-nas="nas1" data-state="waiting"' in page
-        assert "Connected. Session ends in" in page
-        assert "Waiting for you: this client asked to sign in." in page
+        assert "Signed in. Session ends in" in page
         assert "SID-1" not in page and "TOK-1" not in page
 
     @pytest.mark.asyncio
@@ -534,7 +533,7 @@ class TestStartingASignIn:
         async with private.client() as http:
             await sign_in(http)
             page = (await http.get("/")).text
-        assert 'data-state="waiting"' in page and "Waiting for you" in page
+        assert 'data-state="waiting"' in page
 
     @pytest.mark.asyncio
     async def test_repeated_calls_leave_one_request_and_a_status_check_leaves_none(self, private):

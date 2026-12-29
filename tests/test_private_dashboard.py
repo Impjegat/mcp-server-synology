@@ -199,7 +199,7 @@ class TestIdleTextStaysCurrent:
             private.broker.clock.advance(50)  # half the idle limit used up
             second = (await http.get("/api/state")).json()["rows"][0]
 
-        assert 'data-state="connected"' in page and "Connected. Session ends in" in page
+        assert 'data-state="connected"' in page and "Signed in. Session ends in" in page
         assert first["state_text"] == "connected (idle limit in about 1 min)"
         assert second["state_text"] == "connected (idle limit in about 0 min)"
 
@@ -224,15 +224,20 @@ class TestIdleTextStaysCurrent:
             }
             script = (await http.get("/static/dashboard.js")).text
 
-        assert rows[("alice", "nas1")]["state_dot"] == "ok"
-        assert rows[("alice", "nas1")]["state_title"].startswith("Connected. Session ends in ")
-        assert rows[("bob", "nas1")]["state_dot"] == "warn"
-        assert rows[("bob", "nas2")]["state_dot"] == ""
-        assert rows[("bob", "nas2")]["state_title"].startswith("Not connected")
+        # The account is only shown while its client is signed in with it; the one to
+        # offer at a sign-in is there either way.
+        alice, waiting, idle = (
+            rows[k] for k in (("alice", "nas1"), ("bob", "nas1"), ("bob", "nas2"))
+        )
+        assert alice["account_shown"] == alice["account_said"] == alice["account"] == "reader"
+        assert alice["account_title"].startswith("Signed in. Session ends in ")
+        for row in (waiting, idle):
+            assert (row["account_shown"], row["account_said"]) == ("\u2013", "Not signed in")
+            assert row["account"] == "reader" and row["account_title"] == "Not signed in"
         assert rows[("alice", "nas1")]["grant_dot"] == "ok"
         # What the page does with them: change the dots and the ticks' state, never reload
         # for a change of state (a password may be half typed).
-        assert "row.state_title" in script and "row.grant_title" in script
+        assert "row.account_title" in script and "row.grant_title" in script
         assert "clients:refresh" in script and script.count("location.reload") == 1
 
 
@@ -506,6 +511,11 @@ class TestSignInAllStep:
         assert PASSWORD not in caplog.text and OTP not in caplog.text
 
 
+def original(handler):
+    """The log lines the buffer holds as they were, without the name of what logged them."""
+    return [entry["detail"].split(": ", 1)[1] for entry in handler.entries()]
+
+
 class TestLogBuffer:
     def test_it_keeps_only_the_newest_lines(self):
         handler = RingLogHandler(capacity=3)
@@ -515,7 +525,7 @@ class TestLogBuffer:
         logger.setLevel(logging.INFO)
         for number in range(5):
             logger.info("line %d", number)
-        assert [line.split()[-1] for line in handler.lines()] == ["2", "3", "4"]
+        assert [line.split()[-1] for line in original(handler)] == ["2", "3", "4"]
 
     @staticmethod
     def _access_lines(*targets):
@@ -533,7 +543,7 @@ class TestLogBuffer:
                 )
         finally:
             logger.removeHandler(handler)
-        return handler.lines()
+        return original(handler)
 
     def test_requests_the_app_makes_by_itself_are_left_out(self):
         kept = self._access_lines(
@@ -581,7 +591,7 @@ class TestLogBuffer:
         finally:
             root.handlers[:] = before
 
-        lines = handler.lines()
+        lines = original(handler)
         assert len(lines) == 3
         assert '"GET /readyz HTTP/1.1" 503' in lines[0]
         assert '"GET /login/*** HTTP/1.1" 200' in lines[1]
@@ -620,10 +630,10 @@ class TestLogBuffer:
             logger.removeHandler(ring)
             logger.removeHandler(plain)
 
-        assert len(ring.lines()) == 2
-        for line in ring.lines():
+        assert len(original(ring)) == 2
+        for line in original(ring):
             assert "SECRET-ID_1" not in line and "/login/***" in line
-        assert "/login/***?x=2" in ring.lines()[0]
+        assert "/login/***?x=2" in original(ring)[0]
         # The record itself was not changed: the other handler still has the real one.
         assert len(plain.messages) == 2
         assert all("SECRET-ID_1" in message for message in plain.messages)
@@ -642,9 +652,9 @@ class TestLogBuffer:
             logger.info("GET /attention 200")
         finally:
             logger.removeHandler(handler)
-        assert len(handler.lines()) == 1
+        assert len(original(handler)) == 1
 
-    def test_it_takes_the_format_and_the_redaction_of_the_handlers_already_there(self):
+    def test_it_takes_the_redaction_of_the_handlers_already_there(self):
         class Mask(logging.Filter):
             def filter(self, record):
                 record.msg = str(record.msg).replace("SECRET-VALUE", "***")
@@ -661,11 +671,11 @@ class TestLogBuffer:
         try:
             handler = attach()
             logging.getLogger("redaction-check").warning("token SECRET-VALUE here")
-            lines = handler.lines()
+            lines = original(handler)
         finally:
             root.handlers[:] = before
 
-        assert lines and lines[-1] == "FMT token *** here"
+        assert lines and lines[-1] == "token *** here"
 
 
 class TestLogPage:
@@ -699,16 +709,31 @@ class TestLogPage:
         assert api.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_it_shows_the_lines_escaped(self, broker):
+    async def test_the_page_is_filled_by_its_script_and_the_api_gives_what_is_new(self, broker):
         async with self.make(broker, ["started", "<script>alert(1)</script>"]) as http:
             await sign_in(http)
             page = (await http.get("/log")).text
-            api = (await http.get("/api/log")).json()
+            entries = (await http.get("/api/log")).json()["entries"]
+            newer = (await http.get(f"/api/log?after={entries[0]['id']}")).json()["entries"]
+            none = (await http.get(f"/api/log?after={entries[-1]['id']}")).json()["entries"]
+            odd = (await http.get("/api/log?after=-1x")).json()["entries"]
 
-        assert "started" in page
-        assert "<script>alert" not in page and "&lt;script&gt;" in page
+        assert "<tbody></tbody>" in page and "alert(1)" not in page
         assert not re.search(r"<script(?![^>]*\bsrc=)", page)
-        assert api["lines"][-1] == "<script>alert(1)</script>"
+        assert 'id="technical" type="checkbox"' in page and "Show technical lines" in page
+        assert "Copy log" not in page
+        assert [entry["detail"].split(": ")[1] for entry in entries] == [
+            "started",
+            "<script>alert(1)</script>",
+        ]
+        assert newer == entries[1:] and none == [] and odd == entries
+
+    @pytest.mark.asyncio
+    async def test_the_script_only_adds_rows_and_never_writes_markup(self, broker):
+        async with self.make(broker, []) as http:
+            script = (await http.get("/static/log.js")).text
+        assert "innerHTML" not in script and "rows.append(" in script
+        assert "box.textContent" not in script and "rows.textContent" not in script
 
     @pytest.mark.asyncio
     async def test_a_broker_with_no_buffer_says_so(self, private):

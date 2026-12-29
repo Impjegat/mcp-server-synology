@@ -161,11 +161,22 @@ class TestPage:
         assert 'data-field="idle_minutes" value="1.666667"' in page
         assert 'data-field="owner_idle_minutes" value="10"' in page
         assert 'data-field="owner_absolute_hours" value="1"' in page
-        assert page.count('<details class="client"') == 2
-        clients = page.split("<h2>Clients</h2>")[1]
+        # Each device's card holds every client, with its folders on that device.
+        assert page.count('data-client="alice"') == page.count('data-client="bob"') == 2
+        clients = page.split("<h2>Clients on ")[1:]
+        assert len(clients) == 2 and "2 folders" in clients[0] and "2 folders" not in clients[1]
+        clients = "".join(clients)
         shown = re.findall(r'data-kind="path"[^>]* value="([^"]*)"', clients)
         # Each folder in a field of its own, and an empty one in each list's template.
         assert shown == ["/docs", "/photos/2026", "", "", "", ""]
+        assert re.findall(r'role="tab" id="([^"]+)"[^>]*>([^<]+)<', page) == [
+            ("tab-devices", "Devices"),
+            ("tab-security", "Security"),
+        ]
+        devices, security = page.split('role="tabpanel"')[1:]
+        assert " hidden" not in devices.split(">")[0] and " hidden" in security.split(">")[0]
+        for heading in ("This app", "NAS sessions", "Passkeys"):
+            assert f"<h2>{heading}</h2>" in security and heading not in devices
         assert clients.count('<div class="list" data-nas="nas2">') == 2
         assert 'data-kind="write"' in clients and " checked" not in clients
         assert '<script src="/static/settings.js" defer></script>' in page
@@ -206,7 +217,7 @@ class TestPage:
         assert not re.search(r"<script(?![^>]*\bsrc=)", page)
         assert "style=" not in page and " onclick=" not in page
         assert "http://" not in script.text and "https://" not in script.text
-        assert "/api/settings/begin" in script.text and "askPasskey(" in script.text
+        assert "'/api/settings'" in script.text and "askPasskey(" in script.text
 
     @pytest.mark.asyncio
     async def test_posting_the_form_without_the_script_changes_nothing(self, rig):
@@ -463,10 +474,10 @@ class TestCommit:
         assert rig.policy_on_disk()["deny_paths"] == ["/by-hand"]
 
     @pytest.mark.asyncio
-    async def test_the_save_is_logged_by_count_and_never_by_value(self, rig, caplog):
+    async def test_the_save_is_logged_without_any_value(self, rig, caplog):
         import logging
 
-        with caplog.at_level(logging.INFO, logger="synology-private-login"):
+        with caplog.at_level(logging.INFO, logger="synology-activity"):
             async with rig.client() as http:
                 await sign_in(http)
                 token = await csrf(http)
@@ -475,7 +486,7 @@ class TestCommit:
                     token,
                     {"clients": {"alice": {"folders": {"nas1": [folder("/secret-folder")]}}}},
                 )
-        assert "changed the broker's settings (3 change(s))" in caplog.text
+        assert "You: Changed the clients' folders" in caplog.text
         assert "secret-folder" not in caplog.text
 
     @pytest.mark.asyncio

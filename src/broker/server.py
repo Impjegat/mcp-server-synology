@@ -11,7 +11,8 @@
 # MCP transport session id is not a DSM session id and never leads to one.)
 
 import time
-from typing import Any, Callable, Optional, Sequence
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 import mcp.types as types
 from mcp.server import Server, ServerRequestContext
@@ -31,6 +32,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+import activity
 from broker.policy import Policy, PolicyTokenVerifier
 from broker.runtime import BrokerRuntime
 
@@ -104,6 +106,12 @@ def create_broker_app(
         is_ready = bool(ready())
         return JSONResponse({"ready": is_ready}, status_code=200 if is_ready else 503)
 
+    @asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        async with session_manager.run():
+            activity.record(activity.BROKER, "Started and ready for clients")
+            yield
+
     return Starlette(
         routes=[
             Route("/mcp", endpoint=mcp_endpoint),
@@ -117,5 +125,5 @@ def create_broker_app(
             ),
             Middleware(AuthContextMiddleware),
         ],
-        lifespan=lambda app: session_manager.run(),
+        lifespan=lifespan,
     )

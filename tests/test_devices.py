@@ -94,15 +94,16 @@ class World:
         )
         self.probed = []
         self.answer = Probe("trusted")
+        self.settings = SettingsService(
+            self.store, self.runtime, registry._is_tool_allowed, clock=self.broker.clock
+        )
         self.service = DeviceService(
             self.config,
             self.store,
             self.runtime,
             prober=self._probe,
             clock=self.broker.clock,
-        )
-        self.settings = SettingsService(
-            self.store, self.runtime, registry._is_tool_allowed, clock=self.broker.clock
+            settings=self.settings,
         )
 
     def _probe(self, host, port, verify):
@@ -490,6 +491,103 @@ class TestTheTwoSteps:
         assert list(world.config.nas_configs) == ["nas1"]
 
 
+def _folder(path, write=False, delete=False):
+    return {"path": path, "write": write, "delete": delete}
+
+
+class TestOneSaveForADevice:
+    """A device's name and address and its clients' folders are one change, with one
+    passkey check."""
+
+    EDIT = {"action": "edit", "nas": "nas1", "host": "nas1.example.test", "port": 5001}
+
+    def test_a_name_and_folders_together(self, world):
+        clients = {"alice": [_folder("/docs", True), _folder("/new")], "bob": []}
+        changes = world.do(**self.EDIT, name="Office", clients=clients)
+        assert changes[0] == "DS923+: called Office"
+        assert (
+            "alice on DS923+: /docs is now read and write (was read, write and delete)" in changes
+        )
+        assert "alice on DS923+: /new added, read only" in changes
+        assert "bob on DS923+: /photos removed" in changes
+        assert world.on_disk()["nas1"]["name"] == "Office"
+        policy = world.runtime.policy.clients
+        assert policy["alice"].folders["nas1"] == ("/docs", "/new")
+        assert not policy["bob"].folders.get("nas1")
+        assert world.probed == []  # the address is the same
+
+    def test_only_folders_leave_the_device_file_alone(self, world):
+        before = world.settings_file.read_bytes()
+        world.broker.sign_in("alice", "nas1")
+        world.do(**self.EDIT, name="DS923+", clients={"alice": [_folder("/other")]})
+        assert world.settings_file.read_bytes() == before
+        assert world.runtime.policy.clients["alice"].folders["nas1"] == ("/other",)
+        assert world.broker.sessions.get("alice", "nas1") is not None
+
+    def test_only_the_device_leaves_the_policy_file_alone(self, world):
+        before = world.policy_file.read_bytes()
+        clients = {"alice": [_folder("/docs", True, True)], "bob": [_folder("/photos")]}
+        world.do(**self.EDIT, name="Office", clients={"bob": []})
+        assert world.policy_file.read_bytes() != before
+        before = world.policy_file.read_bytes()
+        assert world.do(**self.EDIT, name="Attic", clients={**clients, "bob": []}) == [
+            "Office: called Attic"
+        ]
+        assert world.policy_file.read_bytes() == before
+
+    def test_the_folders_as_they_are_change_nothing(self, world):
+        clients = {"alice": [_folder("/docs", True, True)], "bob": [_folder("/photos")]}
+        # Bob's tools only read, and alice's do everything: that is what the page shows.
+        prepared = world.service.prepare({**self.EDIT, "name": "DS923+", "clients": clients})
+        assert prepared.digest == "" and prepared.changes == []
+
+    def test_a_bad_folder_stops_all_of_it_before_the_network_is_asked(self, world):
+        for clients in (
+            {"alice": [_folder("no-slash")]},
+            {"mallory": []},
+            {"alice": "x"},
+            [],
+        ):
+            request = {**self.EDIT, "host": "other.test", "name": "Office", "clients": clients}
+            with pytest.raises(SettingsError):
+                world.service.prepare(request)
+        assert world.probed == [] and "name" not in world.on_disk()["nas1"]
+
+    def test_a_policy_edited_meanwhile_changes_neither_file(self, world):
+        request = {**self.EDIT, "name": "Office", "clients": {"alice": []}}
+        digest = world.service.prepare(request).digest
+        document = world.policy()
+        document["session"] = {"idle_seconds": 300}
+        world.policy_file.write_text(json.dumps(document))
+        with pytest.raises(SettingsError):
+            world.service.commit(digest)
+        assert "name" not in world.on_disk()["nas1"]
+        assert world.policy()["clients"]["alice"]["folders"] == {"nas1": ["/docs"]}
+
+    def test_it_says_so_when_only_the_folders_could_be_saved(self, world, monkeypatch):
+        request = {**self.EDIT, "name": "Office", "clients": {"alice": []}}
+        digest = world.service.prepare(request).digest
+        monkeypatch.setattr(world.config, "_atomic_write_settings", lambda data: False)
+        with pytest.raises(SettingsError, match="The folders were saved, but not the name"):
+            world.service.commit(digest)
+        assert not world.runtime.policy.clients["alice"].folders.get("nas1")
+
+    def test_the_passkey_is_for_the_folders_too(self, world):
+        request = {**self.EDIT, "name": "Office", "clients": {"alice": []}}
+        other = {**request, "clients": {"alice": [_folder("/elsewhere")]}}
+        digests = {world.service.prepare(r).digest for r in (request, other)}
+        assert len(digests) == 2
+
+    def test_what_the_log_calls_each_change(self, world):
+        title = world.service.title_of
+        assert title(world.service.prepare(NEW).digest) == "Added Attic"
+        edit = {**self.EDIT, "name": "Office"}
+        assert title(world.service.prepare(edit).digest) == "Changed the settings of DS923+"
+        world.do(**NEW)
+        gone = world.service.prepare({"action": "remove", "nas": "nas2"})
+        assert title(gone.digest) == "Removed Attic"
+
+
 class TestOverHttp:
     def app(self, world):
         self.owner = ConfirmingOwner()
@@ -550,8 +648,9 @@ class TestOverHttp:
             done = await commit("/api/devices/commit", begun["state"], PROOF)
             assert done.json()["ok"] is True and "nas2" in world.on_disk()
             page = (await http.get("/settings")).text
-            assert "<summary>Attic</summary>" in page and page.count('data-action="remove"') == 2
-            assert "Folder on Attic" in page
+            assert '<span data-name-of="nas2">Attic</span></summary>' in page
+            assert 'Clients on <span data-name-of="nas2">Attic</span>' in page
+            assert page.count('data-action="remove"') == 2
             home = (await http.get("/")).text
             assert re.findall(r'role="tab" [^>]*>([^<]+)<', home) == ["DS923+", "Attic"]
 

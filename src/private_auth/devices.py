@@ -1,7 +1,8 @@
 # src/private_auth/devices.py - The NAS units the owner manages from the private page.
 #
 # The list of them: add one, change where it is or what it is called, approve its
-# certificate, remove it. One action at a time, each worked out and checked first
+# certificate, remove it. Changing one takes its clients' folders there along, so that a
+# device's card has one Save. One action at a time, each worked out and checked first
 # (`prepare`) and applied only after a fresh passkey check bound to exactly that action
 # (`commit`), as with the other settings. Every NAS in the list is in use. The account to
 # sign in as is not kept here: it is chosen at each client's sign-in.
@@ -34,7 +35,13 @@ from broker.policy_store import PolicyStore
 from broker.runtime import BrokerRuntime
 from nas_names import UNNAMED, clean_name
 from private_auth.discovery import Found, find
-from private_auth.settings import Prepared, SettingsError, digest_of, give_nas
+from private_auth.settings import (
+    Prepared,
+    SettingsError,
+    SettingsService,
+    digest_of,
+    give_nas,
+)
 from utils import nas_tls
 from utils.nas_tls import pin_for
 
@@ -158,8 +165,11 @@ class DeviceService:
         prober: Callable[[str, int, Any], Probe] = probe,
         finder: Callable[[], List[Found]] = find,
         clock: Callable[[], float] = time.monotonic,
+        settings: Optional[SettingsService] = None,
     ):
         self._config = config
+        # Works out a change of the clients' folders, which is saved with the device's.
+        self._settings = settings
         self._store = store
         self._runtime = runtime
         self._probe = prober
@@ -255,6 +265,20 @@ class DeviceService:
             self._pending[digest] = held
         return Prepared(digest, held.changes)
 
+    def title_of(self, digest: str) -> str:
+        """What the owner's log calls the action `digest` names."""
+        with self._lock:
+            held = self._pending.get(digest)
+        if held is None:
+            return "Changed the settings"
+        if held.action == "add":
+            return f"Added {held.fields['name']}"
+        label = self._runtime.nas_label(held.nas)
+        return {
+            "remove": f"Removed {label}",
+            "certificate": f"Approved a new certificate for {label}",
+        }.get(held.action, f"Changed the settings of {label}")
+
     def commit(self, digest: str) -> List[str]:
         """Apply the action `digest` names, after the passkey confirmed it. Once only."""
         with self._lock:
@@ -264,6 +288,8 @@ class DeviceService:
         with self._applying:
             if held.action == "remove":
                 self._apply_remove(held)
+            elif held.action == "edit":
+                self._apply_edit(held)
             else:
                 self._apply_entry(held)
                 if held.action == "add":
@@ -407,7 +433,10 @@ class DeviceService:
         now = self._config.nas_configs[nas]
         label = self._runtime.nas_label(nas)
         fields = self._fields(request, nas)
-        changes, fingerprint = [], ""
+        # The clients' folders first: they are checked without asking the network.
+        policy, folder_changes = self._folders(request, nas)
+        changes: List[str] = []
+        fingerprint = ""
         moved = (fields["host"], fields["port"]) != _address(now)
         if moved:
             fingerprint, about = self._try_address(
@@ -419,7 +448,30 @@ class DeviceService:
             changes.append(f"Sessions on {label} end")
         if fields["name"] != (_called(now) or UNNAMED):
             changes.append(f"{label}: called {fields['name']}")
-        return self._hold("edit", nas, changes, fields=fields, fingerprint=fingerprint)
+        if not changes:
+            fields = {}
+        return self._hold(
+            "edit",
+            nas,
+            changes + folder_changes,
+            fields=fields,
+            fingerprint=fingerprint,
+            policy=policy,
+        )
+
+    def _folders(
+        self, request: Dict[str, Any], nas: str
+    ) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], List[str]]:
+        """The policy with the clients' folders on this device as given, and what differs.
+        `clients` is `{name: [{"path": str, "write": bool, "delete": bool}]}`."""
+        clients = request.get("clients")
+        if clients is None:
+            return None, []
+        if not isinstance(clients, dict) or self._settings is None:
+            raise SettingsError("clients: an unexpected setting was given")
+        proposal = {"clients": {name: {"folders": {nas: given}} for name, given in clients.items()}}
+        new, base, changes = self._settings.work_out(proposal)
+        return ((new, base) if changes else None), changes
 
     def _prepare_certificate(self, request: Dict[str, Any]) -> _Pending:
         """Look at the certificate again, for a NAS that has renewed its own."""
@@ -465,13 +517,30 @@ class DeviceService:
                 "settings.json could not be changed, so the device is still listed."
             )
 
+    def _apply_edit(self, held: _Pending) -> None:
+        """The clients' folders and the device's own entry are in two files. The policy
+        goes first, because it is refused, with nothing changed, if it is not the one the
+        change was worked out on any more."""
+        if held.policy is not None:
+            self._save_policy(*held.policy)
+        if not held.fields:
+            return
+        try:
+            self._apply_entry(held)
+        except SettingsError as error:
+            if held.policy is None:
+                raise
+            raise SettingsError(
+                f"The folders were saved, but not the name and address. {error}"
+            ) from None
+
     def _apply_entry(self, held: _Pending) -> None:
         fields = dict(held.fields)
         if held.fingerprint:
             fields.update(certificate_sha256=held.fingerprint, ca_file=None)
         before = self._config.nas_configs.get(held.nas)
         if not self._config.change_nas(held.nas, fields, new=held.action == "add"):
-            raise SettingsError("settings.json could not be changed, so nothing was.")
+            raise SettingsError("settings.json could not be changed, so the device was not.")
         after = self._config.nas_configs[held.nas]
         if before is None:
             return
