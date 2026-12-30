@@ -1,7 +1,9 @@
 //! Makes Windows show this app's notifications.
 //!
-//! Windows drops, without an error, the notifications of an app whose id (AppUserModelID)
-//! it does not know. An installer makes an id known through a Start menu shortcut that
+//! Windows shows no banner, and reports no error, for an app whose id (AppUserModelID) it
+//! does not know. Tried on Windows Server 2022: no banner before this key was there, one
+//! with the app's name after. Nothing Windows answers tells the two apart (the notification
+//! counts as delivered either way), so a test cannot see it. An installer makes an id known through a Start menu shortcut that
 //! carries it; this app has no installer, so it registers the id itself: one key with the
 //! app's name, for this Windows account only.
 
@@ -43,25 +45,35 @@ fn write(id: &str, name: &str) -> windows::core::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use windows::core::HSTRING;
-    use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
-    use windows::UI::Notifications::ToastNotificationManager;
-
-    /// Whether Windows knows the app: it answers for an app it knows, whatever the user's
-    /// settings are, and has nothing to answer for one it does not.
-    fn known(id: &str) -> bool {
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))
-            .and_then(|notifier| notifier.Setting())
-            .is_ok()
-    }
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegDeleteTreeW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+    };
 
     #[test]
-    fn windows_knows_the_app_once_it_is_registered() {
+    fn the_app_s_name_is_registered_under_its_id() {
         let id = format!("local.synology-broker.test-{}", std::process::id());
-        assert!(!known(&id), "an app nobody registered is not known");
-        write(&id, "Synology Broker test").unwrap();
-        let after = known(&id);
+        // Twice: it is done at every start.
+        write(&id, "An older and longer name").unwrap();
+        write(&id, "Synology Broker").unwrap();
+
+        let mut value = [0u16; 64];
+        let mut bytes = std::mem::size_of_val(&value) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &key(&id),
+                w!("DisplayName"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(value.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &key(&id)) }.ok().unwrap();
-        assert!(after, "a registered app is known");
+
+        read.ok().unwrap();
+        let length = bytes as usize / 2 - 1; // without the final zero
+        assert_eq!(String::from_utf16_lossy(&value[..length]), "Synology Broker");
     }
 }
