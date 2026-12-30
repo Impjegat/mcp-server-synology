@@ -21,20 +21,34 @@ jobs:
           Get-Service WpnService, 'WpnUserService*', WebClient -ErrorAction SilentlyContinue | Format-Table Name, Status
           Get-Process explorer, ShellExperienceHost -ErrorAction SilentlyContinue | Format-Table Name, SessionId
           "session: $((Get-Process -Id $PID).SessionId) os: $([Environment]::OSVersion.Version)"
-          function Probe($label, $id) {
-            try { $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id); "$label setting: $($n.Setting)" }
-            catch { "$label setting ERROR: $($_.Exception.GetBaseException().HResult.ToString('X8')) $($_.Exception.GetBaseException().Message)" }
-            try {
-              $x = New-Object Windows.Data.Xml.Dom.XmlDocument
-              $x.LoadXml('<toast><visual><binding template="ToastGeneric"><text>hi</text></binding></visual></toast>')
-              $n.Show([Windows.UI.Notifications.ToastNotification]::new($x)); Start-Sleep 2
-              "$label history: $([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($id).Count)"
-            } catch { "$label show ERROR: $($_.Exception.GetBaseException().HResult.ToString('X8')) $($_.Exception.GetBaseException().Message)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($label) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $w = 420; $h = 300
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Width - $w, $b.Height - $h, 0, 0, $bmp.Size)
+            $m = New-Object System.IO.MemoryStream
+            $bmp.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            "SHOT $label $([Convert]::ToBase64String($m.ToArray()))"
           }
-          Probe 'powershell' '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+          function Setting($id) {
+            $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id)
+            $e = $Error.Count; $v = $n.Setting; if ($Error.Count -gt $e) { "error $($Error[0].Exception.Message)" } else { "[$v]" }
+          }
+          function Probe($label, $id) {
+            "$label before: $(Setting $id)"
+            $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id)
+            $x = New-Object Windows.Data.Xml.Dom.XmlDocument
+            $x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$label</text><text>body</text></binding></visual></toast>")
+            $n.Show([Windows.UI.Notifications.ToastNotification]::new($x)); Start-Sleep 3
+            Shot $label
+            "$label after: $(Setting $id) history $([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($id).Count)"
+            Start-Sleep 5
+          }
+          Shot 'empty'
           Probe 'unregistered' 'local.probe.none'
           $k = 'HKCU:\Software\Classes\AppUserModelId\local.probe.reg'
-          New-Item $k -Force | Out-Null; New-ItemProperty $k DisplayName -Value 'Probe' | Out-Null
+          New-Item $k -Force | Out-Null; New-ItemProperty $k DisplayName -Value 'Probe App' | Out-Null
           Probe 'registry' 'local.probe.reg'
-          Start-Sleep 5
-          Probe 'registry again' 'local.probe.reg'
+          Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings' | ForEach-Object Name
