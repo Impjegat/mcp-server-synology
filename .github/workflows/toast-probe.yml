@@ -1,0 +1,40 @@
+name: Toast probe (temporary)
+on:
+  push:
+    branches: [claude/project-thread-uhbknq]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    timeout-minutes: 10
+    steps:
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+          [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+          Get-Service WpnService, 'WpnUserService*', WebClient -ErrorAction SilentlyContinue | Format-Table Name, Status
+          Get-Process explorer, ShellExperienceHost -ErrorAction SilentlyContinue | Format-Table Name, SessionId
+          "session: $((Get-Process -Id $PID).SessionId) os: $([Environment]::OSVersion.Version)"
+          function Probe($label, $id) {
+            try { $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id); "$label setting: $($n.Setting)" }
+            catch { "$label setting ERROR: $($_.Exception.GetBaseException().HResult.ToString('X8')) $($_.Exception.GetBaseException().Message)" }
+            try {
+              $x = New-Object Windows.Data.Xml.Dom.XmlDocument
+              $x.LoadXml('<toast><visual><binding template="ToastGeneric"><text>hi</text></binding></visual></toast>')
+              $n.Show([Windows.UI.Notifications.ToastNotification]::new($x)); Start-Sleep 2
+              "$label history: $([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($id).Count)"
+            } catch { "$label show ERROR: $($_.Exception.GetBaseException().HResult.ToString('X8')) $($_.Exception.GetBaseException().Message)" }
+          }
+          Probe 'powershell' '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+          Probe 'unregistered' 'local.probe.none'
+          $k = 'HKCU:\Software\Classes\AppUserModelId\local.probe.reg'
+          New-Item $k -Force | Out-Null; New-ItemProperty $k DisplayName -Value 'Probe' | Out-Null
+          Probe 'registry' 'local.probe.reg'
+          Start-Sleep 5
+          Probe 'registry again' 'local.probe.reg'
