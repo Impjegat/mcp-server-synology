@@ -156,7 +156,7 @@ class SessionPolicy:
 
     idle_seconds: int = 900
     absolute_seconds: int = 28800
-    pending_seconds: int = 300
+    pending_seconds: int = 3600
     owner_idle_seconds: int = 600
     owner_absolute_seconds: int = 3600
 
@@ -429,6 +429,10 @@ def parse_policy(
     _expect(
         values["owner_absolute_seconds"] <= 24 * 3600,
         "session.owner_absolute_seconds may not exceed 24 hours",
+    )
+    _expect(
+        values["pending_seconds"] <= 24 * 3600,
+        "session.pending_seconds may not exceed 24 hours",
     )
     session = SessionPolicy(**values)
 

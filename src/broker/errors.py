@@ -62,13 +62,30 @@ def is_session_lost(code: Any) -> bool:
         return False
 
 
+def why_refused(code: Any) -> str:
+    """What a session-lost `code` says happened, for the owner's log."""
+    try:
+        number = int(code)
+    except (TypeError, ValueError):
+        return ""
+    why = {
+        106: "it timed out on the NAS. DSM's own limit is under Control Panel > Security",
+        107: "another sign-in with the same account replaced it",
+        119: "the NAS no longer knows it",
+    }.get(number)
+    return f"{why} (code {number})" if why else f"code {number}"
+
+
 class AuthenticationRequired(Exception):  # noqa: N818
     """No usable DSM session exists, and a new private login is needed."""
 
     code = AUTHENTICATION_REQUIRED
 
-    def __init__(self, message: Optional[str] = None):
+    def __init__(self, message: Optional[str] = None, *, dsm_code: Any = None):
         super().__init__(message or _AUTHENTICATION_REQUIRED_MESSAGE)
+        # The code the NAS refused the session with, or None when there was no session.
+        # For the owner's log; it is not in the message, which goes to the AI client.
+        self.dsm_code = dsm_code
 
 
 class AuthorizationDenied(Exception):  # noqa: N818

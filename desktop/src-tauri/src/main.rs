@@ -14,6 +14,7 @@ mod launch;
 mod monitor;
 mod pagelog;
 mod state;
+mod toast;
 mod tray;
 mod trust;
 
@@ -231,6 +232,7 @@ fn main() {
             }
             builder.build()?;
             tray::build(app.handle())?;
+            toast::register(&app.config().identifier);
             monitor::spawn(app.handle().clone());
             Ok(())
         })

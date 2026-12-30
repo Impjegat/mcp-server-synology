@@ -36,9 +36,14 @@ features = [
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_System_JobObjects",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.61"
+features = ["UI_Notifications"]
 
 [profile.release]
 # A small single .exe: the point of the app is that it is one portable file.

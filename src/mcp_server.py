@@ -28,6 +28,7 @@ from broker.errors import (
     AuthenticationRequired,
     AuthorizationDenied,
     SessionRenewedNotRepeated,
+    why_refused,
 )
 from broker.file_policy import FolderGuard, FolderPolicy
 from config import config
@@ -496,6 +497,18 @@ class SynologyMCPServer:
     # the check that a session the NAS just refused is really gone.
     _SESSION_CHECK = ("SYNO.FileStation.Info", "get", 2)
 
+    def _connected_urls(self) -> set[str]:
+        """The addresses of the NAS units this client is signed in to now. Asks the
+        broker, which knows of a sign-in before this executor has used it. Changes
+        nothing here and does not count as use."""
+        if self.session_bridge is None:
+            return set(self.sessions)
+        return {
+            url
+            for url in set(self.nas_name_map.values())
+            if self.session_bridge.current(url, touch=False) is not None
+        }
+
     def _session_still_works(self, arguments: dict) -> bool:
         """After a request was refused as if signed out: whether the session
         behind it still works, by one read made with it now.
@@ -524,10 +537,10 @@ class SynologyMCPServer:
             return False
         return result.get("success") is True
 
-    def _session_lost(self, arguments: dict) -> None:
-        """The NAS said the session behind this call is gone. Forget it here,
-        so status stops showing it and the next call asks for a new sign-in
-        instead of failing the same way again, and tell the broker."""
+    def _session_lost(self, arguments: dict, reason: str = "") -> None:
+        """The NAS said the session behind this call is gone (`reason` is what it
+        said). Forget it here, so status stops showing it and the next call does not
+        fail the same way again, and tell the broker, which asks for a new sign-in."""
         try:
             base_url = self._get_base_url(arguments)
         except Exception:
@@ -537,7 +550,7 @@ class SynologyMCPServer:
         generation = self._generations.get(base_url)
         self._drop_session(base_url)
         if self.session_bridge is not None:
-            self.session_bridge.lost(base_url, generation)
+            self.session_bridge.lost(base_url, generation, reason)
 
     def _require_session(self, base_url: str) -> None:
         """Raise unless there is an active session for `base_url`. In broker
@@ -1051,7 +1064,7 @@ class SynologyMCPServer:
                 )
                 return self._error_result(SESSION_STILL_ACTIVE_MESSAGE)
             logger.info(f"Tool {name} needs authentication")
-            self._session_lost(arguments)
+            self._session_lost(arguments, why_refused(e.dsm_code))
             return self._error_result(str(e))
         except AuthorizationDenied as e:
             logger.warning(f"Tool {name} denied by policy")
@@ -1153,7 +1166,8 @@ class SynologyMCPServer:
           - base_url: a full URL like https://10.0.0.51:5001
           - nas_name: a name from synology_list_nas like 'DS923+', or a key from
             settings.json like 'nas1'
-        Falls back to the first connected NAS if neither is provided.
+        If neither is provided: in broker mode the one NAS that is connected, or the only
+        one there is; otherwise the first connected one.
         """
         # Try nas_name first
         nas_name = arguments.get("nas_name")
@@ -1186,13 +1200,23 @@ class SynologyMCPServer:
                 )
             return base_url
 
-        # With several in use, a guess could change files on the wrong one.
-        if config.auth_mode == "broker" and len(self.sessions) > 1:
-            labels = nas_labels(config.nas_configs)
-            raise Exception(
-                "More than one NAS is connected. Say which with nas_name. Available: "
-                f"{[labels.get(n, n) for n in self.nas_name_map]}"
-            )
+        if config.auth_mode == "broker":
+            connected = self._connected_urls()
+            if len(connected) == 1:
+                return next(iter(connected))
+            # Signed in to none, with only one to choose from: the call is for that one,
+            # and asks for a sign-in there.
+            known = set(self.nas_name_map.values())
+            if not connected and len(known) == 1:
+                return next(iter(known))
+            if connected:
+                # With several in use, a guess could change files on the wrong one.
+                labels = nas_labels(config.nas_configs)
+                raise Exception(
+                    "More than one NAS is connected. Say which with nas_name. Available: "
+                    f"{[labels.get(n, n) for n in self.nas_name_map]}"
+                )
+            raise Exception("No nas_name or base_url provided and no active sessions.")
 
         # Fall back to first connected session
         if self.sessions:

@@ -33,6 +33,8 @@ class SessionRecord:
     generation: int
     created_at: float
     last_used: float
+    # Why it ended, once a deadline has ended it: a sentence's end, for the owner's log.
+    ended: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -70,6 +72,13 @@ ATTEMPT_IN_PROGRESS = "in_progress"  # another attempt already holds it
 Key = Tuple[str, str]
 
 
+def _span(seconds: int) -> str:
+    for unit, name in ((3600, "h"), (60, "min")):
+        if seconds % unit == 0:
+            return f"{seconds // unit} {name}"
+    return f"{seconds} s"
+
+
 class SessionManager:
     def __init__(self, policy: SessionPolicy, *, clock: Callable[[], float] = time.monotonic):
         self._policy = policy
@@ -99,15 +108,20 @@ class SessionManager:
 
     # -- internals ---------------------------------------------------------
 
-    def _is_expired(self, record: SessionRecord, now: float) -> bool:
-        return (
-            now - record.created_at >= self._policy.absolute_seconds
-            or now - record.last_used >= self._policy.idle_seconds
-        )
+    def _why_expired(self, record: SessionRecord, now: float) -> str:
+        """Which deadline `record` has reached, in words, or "" when it has reached none."""
+        if now - record.created_at >= self._policy.absolute_seconds:
+            return f"it reached its limit of {_span(self._policy.absolute_seconds)}"
+        if now - record.last_used >= self._policy.idle_seconds:
+            return f"it was not used for {_span(self._policy.idle_seconds)}"
+        return ""
 
     def _expire_locked(self, now: float) -> None:
-        for key in [k for k, r in self._sessions.items() if self._is_expired(r, now)]:
-            self._expired.append(self._sessions.pop(key))
+        for key, record in list(self._sessions.items()):
+            why = self._why_expired(record, now)
+            if why:
+                del self._sessions[key]
+                self._expired.append(replace(record, ended=why))
         for key in [k for k, p in self._pending.items() if p.expires_at <= now]:
             del self._pending[key]
             self._attempts.pop(key, None)
@@ -209,6 +223,16 @@ class SessionManager:
             if record is None or generation is None or record.generation != generation:
                 return False
             del self._sessions[key]
+            return True
+
+    def refused_by_nas(self, owner: str, nas: str, generation: Optional[int]) -> bool:
+        """The NAS no longer accepts the session with `generation`: end it and ask the
+        owner to sign in again, in one step, so that the client's next call is not needed
+        for that. True if a session was removed; if none was, nothing is asked."""
+        with self._lock:
+            if not self.invalidate(owner, nas, generation):
+                return False
+            self.begin_pending(owner, nas)
             return True
 
     def revoke(self, owner: str, nas: Optional[str] = None) -> List[SessionRecord]:

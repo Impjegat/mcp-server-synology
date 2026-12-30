@@ -641,3 +641,5 @@ ROUTES_AT_LEVEL[9] = ROUTES_AT_LEVEL[8]
 ROUTES_AT_LEVEL[10] = ROUTES_AT_LEVEL[9] | {"GET /static/account.js"}
 # Level 11: the log in plain words, tabs in Settings, requests as bars on the Clients page.
 ROUTES_AT_LEVEL[11] = ROUTES_AT_LEVEL[10] | {"GET /static/tabs.js"}
+# Level 12 (a request to sign in as soon as the NAS ends a session) added none.
+ROUTES_AT_LEVEL[12] = ROUTES_AT_LEVEL[11]

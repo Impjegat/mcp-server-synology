@@ -8,10 +8,10 @@
 
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::alerts::Attention;
+use crate::alerts::{Alert, Attention};
 use crate::commands;
 use crate::state::{is_outdated, AppState, Inner, Phase, Stage, START_DEADLINE_SECONDS};
 use crate::tray;
@@ -121,7 +121,7 @@ struct Outcome {
     just_started: bool,
     /// The broker was running and is not any more: its page is taken away.
     left_running: bool,
-    alerts: Vec<crate::alerts::Alert>,
+    alerts: Vec<Alert>,
 }
 
 /// Apply what a look found to the state. `generation` is the value `inner.generation`
@@ -275,6 +275,13 @@ pub async fn tick(app: &AppHandle) -> Duration {
     }
 
     for alert in outcome.alerts {
+        if alert == Alert::Waiting {
+            // Windows may be set not to show notifications: the taskbar button says it too,
+            // until the window is opened. Nothing happens if the window is in front.
+            if let Some(window) = app.get_window("main") {
+                let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+            }
+        }
         let _ = app.notification().builder().title(alert.title()).body(alert.body()).show();
     }
     tray::update(app, phase == Phase::Running, snapshot.as_ref());

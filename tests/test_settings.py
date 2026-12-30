@@ -86,6 +86,7 @@ class TestSessionTimes:
                 "session": {
                     "idle_minutes": 30,
                     "absolute_hours": 4,
+                    "pending_minutes": 120,
                     "owner_idle_minutes": 5,
                     "owner_absolute_hours": 1.5,
                 }
@@ -94,6 +95,7 @@ class TestSessionTimes:
         assert new["session"] == {
             "idle_seconds": 1800,
             "absolute_seconds": 14400,
+            "pending_seconds": 7200,
             "owner_idle_seconds": 300,
             "owner_absolute_seconds": 5400,
         }
@@ -113,6 +115,8 @@ class TestSessionTimes:
             ("absolute_hours", 24 * 7 + 1),
             ("owner_idle_minutes", 0),
             ("owner_absolute_hours", 25),
+            ("pending_minutes", 0),
+            ("pending_minutes", 24 * 60 + 1),
             ("idle_minutes", True),
             ("idle_minutes", "30"),
             ("idle_minutes", None),
@@ -483,6 +487,7 @@ class TestServiceView:
         assert view["idle_minutes"] == pytest.approx(100 / 60)
         assert view["absolute_hours"] == pytest.approx(1000 / 3600)
         assert view["owner_idle_minutes"] == 10 and view["owner_absolute_hours"] == 1
+        assert view["pending_minutes"] == pytest.approx(50 / 60)
         alice = next(c for c in view["clients"] if c["name"] == "alice")
         # Every device, also the one alice has nothing on: that is where it is given.
         nas1, nas2 = alice["nas"]
