@@ -608,6 +608,28 @@ class TestCommit:
         broker.runtime.reap_expired()
         assert broker.logged_out.wait(2)
 
+    @pytest.mark.parametrize("minutes, kept", [(1, 60), (2, 120), (180, 10800)])
+    def test_a_request_to_sign_in_is_kept_as_long_as_the_setting_says(
+        self, service, broker, minutes, kept
+    ):
+        waiting = broker.sessions.begin_pending("alice", "nas1")  # made under the old 50 s
+        commit(service, {"session": {"pending_minutes": minutes}})
+        later = broker.sessions.begin_pending("bob", "nas1")
+
+        broker.clock.advance(kept - 1)
+        assert broker.sessions.counts(0)["waiting"] == 2
+        assert broker.sessions.find_pending(waiting.request_id) == waiting
+        assert broker.sessions.find_pending(later.request_id) == later
+        broker.clock.advance(1)
+        assert broker.sessions.counts(0)["waiting"] == 0
+
+    def test_a_shorter_time_ends_a_request_that_has_waited_longer(self, service, broker):
+        commit(service, {"session": {"pending_minutes": 60}})
+        broker.sessions.begin_pending("alice", "nas1")
+        broker.clock.advance(300)
+        commit(service, {"session": {"pending_minutes": 4}})
+        assert broker.sessions.pending("alice", "nas1") is None
+
     def test_a_change_can_be_confirmed_only_once(self, service):
         prepared = service.prepare({"clients": {"alice": WRITES}})
         service.commit(prepared.digest)

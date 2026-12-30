@@ -51,7 +51,6 @@ class PendingLogin:
     owner: str
     nas: str
     created_at: float
-    expires_at: float
 
 
 @dataclass(frozen=True)
@@ -98,7 +97,8 @@ class SessionManager:
         self._expired: List[SessionRecord] = []
 
     def set_policy(self, policy: SessionPolicy) -> None:
-        """Change the lifetimes. Sessions already open are judged by the new ones from
+        """Change the lifetimes. Sessions already open, and requests to sign in already
+        waiting, are judged by the new ones from
         the next check, so shortening them can end a session at once, and lengthening
         them lets one run longer than it was promised. Only the owner's settings page
         calls this."""
@@ -122,7 +122,10 @@ class SessionManager:
             if why:
                 del self._sessions[key]
                 self._expired.append(replace(record, ended=why))
-        for key in [k for k, p in self._pending.items() if p.expires_at <= now]:
+        # Judged by the limit in force now, like a session, so that a change of it in
+        # Settings also holds for the requests already waiting.
+        kept = self._policy.pending_seconds
+        for key in [k for k, p in self._pending.items() if now - p.created_at >= kept]:
             del self._pending[key]
             self._attempts.pop(key, None)
 
@@ -328,7 +331,6 @@ class SessionManager:
                 owner=owner,
                 nas=nas,
                 created_at=now,
-                expires_at=now + self._policy.pending_seconds,
             )
             self._pending[key] = pending
             return pending
