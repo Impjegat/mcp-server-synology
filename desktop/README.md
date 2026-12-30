@@ -7,7 +7,7 @@ One `.exe` (about 4 MB), no installer. It:
 - **starts the broker** as its own Windows account with no console window (you type that account's Windows password once; it is used for the instant it takes to start the broker and is not kept);
 - **shows the broker's private page** (passkey, clients, settings, log) in the same window, never in your browser;
 - **updates the broker's code** to the version the app was built from, when the broker is older;
-- sits in the **tray** as a status light (grey stopped, green running, amber a client is waiting for you) and sends **notifications** when a client is waiting, a session is about to reach its limit, or a client's grant needs renewing.
+- sits in the **tray** as a status light (grey stopped, green running, amber a client is waiting for you) and sends **notifications** when a client is waiting, a session is about to reach its limit, or a client's grant needs renewing. When a client starts waiting, the app's taskbar button flashes too, in case Windows is set not to show notifications.
 
 It is a shell around the broker, not a second authority. It never sees your NAS password, one-time code or a NAS session: those are typed into the broker's own page. Settings (session times, folders, write access) are changed on that page and need your passkey again; the app has no way to change them.
 
@@ -109,6 +109,8 @@ If yours is not offered, add one that is, once: open the broker's page in your u
 - The app runs as **you**, like the AI tools you use. The broker is protected from them by running as a different account. The app does not change that, but it does mean a program that can **edit this app, its settings file or the start script** could make the app launch something else as the broker's account when you type that password. Keep this folder, and the broker's start script, somewhere an AI tool cannot write, and hover over the password label when in doubt.
 - **Stop, and closing the app, are hard stops.** The broker cannot log its NAS sessions out when it is ended this way, so they linger on the NAS until its own timeout. Press **Disconnect all** on the dashboard first if that matters. (A graceful stop from the app is a known follow-up.)
 - **Trusting the CA** is a change to your Windows account that outlives the app: see above for when it is safe and how to undo it.
+
+- **Notifications need one entry in your registry.** Windows drops the notifications of an app it does not know, and an app without an installer is not known. At each start the app writes its name under `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\local.synology-broker.desktop`; delete that key if you stop using the app. Whether they are shown is still up to Windows' own settings (*Settings > System > Notifications*, and Do not disturb).
 
 ## Not yet checked on the real broker
 

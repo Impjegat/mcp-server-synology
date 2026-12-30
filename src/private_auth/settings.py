@@ -67,6 +67,7 @@ _SESSION_FIELDS: Dict[str, Tuple[str, int, int, int, str]] = {
         "End a NAS session after being unused for",
     ),
     "absolute_hours": ("absolute_seconds", 3600, 300, 7 * _DAY, "End a NAS session after"),
+    "pending_minutes": ("pending_seconds", 60, 60, _DAY, "Keep a request to sign in for"),
 }
 _MAX_FOLDERS = 50
 _MAX_FOLDER_LENGTH = 1024
@@ -361,6 +362,7 @@ class SettingsService:
             "owner_absolute_hours": session.owner_absolute_seconds / 3600,
             "idle_minutes": session.idle_seconds / 60,
             "absolute_hours": session.absolute_seconds / 3600,
+            "pending_minutes": session.pending_seconds / 60,
             "clients": clients,
             "restricted_mode": policy.restricted_mode,
         }

@@ -86,6 +86,7 @@ class TestSessionTimes:
                 "session": {
                     "idle_minutes": 30,
                     "absolute_hours": 4,
+                    "pending_minutes": 120,
                     "owner_idle_minutes": 5,
                     "owner_absolute_hours": 1.5,
                 }
@@ -94,6 +95,7 @@ class TestSessionTimes:
         assert new["session"] == {
             "idle_seconds": 1800,
             "absolute_seconds": 14400,
+            "pending_seconds": 7200,
             "owner_idle_seconds": 300,
             "owner_absolute_seconds": 5400,
         }
@@ -113,6 +115,8 @@ class TestSessionTimes:
             ("absolute_hours", 24 * 7 + 1),
             ("owner_idle_minutes", 0),
             ("owner_absolute_hours", 25),
+            ("pending_minutes", 0),
+            ("pending_minutes", 24 * 60 + 1),
             ("idle_minutes", True),
             ("idle_minutes", "30"),
             ("idle_minutes", None),
@@ -483,6 +487,7 @@ class TestServiceView:
         assert view["idle_minutes"] == pytest.approx(100 / 60)
         assert view["absolute_hours"] == pytest.approx(1000 / 3600)
         assert view["owner_idle_minutes"] == 10 and view["owner_absolute_hours"] == 1
+        assert view["pending_minutes"] == pytest.approx(50 / 60)
         alice = next(c for c in view["clients"] if c["name"] == "alice")
         # Every device, also the one alice has nothing on: that is where it is given.
         nas1, nas2 = alice["nas"]
@@ -602,6 +607,28 @@ class TestCommit:
         assert broker.sessions.get("alice", "nas1", touch=False) is None
         broker.runtime.reap_expired()
         assert broker.logged_out.wait(2)
+
+    @pytest.mark.parametrize("minutes, kept", [(1, 60), (2, 120), (180, 10800)])
+    def test_a_request_to_sign_in_is_kept_as_long_as_the_setting_says(
+        self, service, broker, minutes, kept
+    ):
+        waiting = broker.sessions.begin_pending("alice", "nas1")  # made under the old 50 s
+        commit(service, {"session": {"pending_minutes": minutes}})
+        later = broker.sessions.begin_pending("bob", "nas1")
+
+        broker.clock.advance(kept - 1)
+        assert broker.sessions.counts(0)["waiting"] == 2
+        assert broker.sessions.find_pending(waiting.request_id) == waiting
+        assert broker.sessions.find_pending(later.request_id) == later
+        broker.clock.advance(1)
+        assert broker.sessions.counts(0)["waiting"] == 0
+
+    def test_a_shorter_time_ends_a_request_that_has_waited_longer(self, service, broker):
+        commit(service, {"session": {"pending_minutes": 60}})
+        broker.sessions.begin_pending("alice", "nas1")
+        broker.clock.advance(300)
+        commit(service, {"session": {"pending_minutes": 4}})
+        assert broker.sessions.pending("alice", "nas1") is None
 
     def test_a_change_can_be_confirmed_only_once(self, service):
         prepared = service.prepare({"clients": {"alice": WRITES}})

@@ -63,7 +63,7 @@ impl AlertState {
     pub fn update(&mut self, now: Attention) -> Vec<Alert> {
         let before = self.last.unwrap_or_default();
         let mut alerts = Vec::new();
-        if now.waiting > 0 && before.waiting == 0 {
+        if now.waiting > before.waiting {
             alerts.push(Alert::Waiting);
         }
         if now.sessions_ending_soon > before.sessions_ending_soon {
@@ -128,12 +128,13 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_client_is_announced_once_until_it_clears() {
+    fn each_client_that_starts_waiting_is_announced_once() {
         let mut state = AlertState::default();
         assert_eq!(state.update(counts(0, 0, 0, 0)), vec![]);
         assert_eq!(state.update(counts(1, 0, 0, 0)), vec![Alert::Waiting]);
         assert_eq!(state.update(counts(1, 0, 0, 0)), vec![]);
-        assert_eq!(state.update(counts(2, 0, 0, 0)), vec![]);
+        assert_eq!(state.update(counts(2, 0, 0, 0)), vec![Alert::Waiting]);
+        assert_eq!(state.update(counts(1, 1, 0, 0)), vec![]);
         assert_eq!(state.update(counts(0, 2, 0, 0)), vec![]);
         assert_eq!(state.update(counts(1, 2, 0, 0)), vec![Alert::Waiting]);
     }

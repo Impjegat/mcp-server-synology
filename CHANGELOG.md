@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Fixed
+- **You are told when the NAS ends a client's sign-in.** The private-page level is now 12 and the app requires 12, so a rebuilt app offers Update Broker.
+  - When the NAS refused a session (106, 107 or 119), the call that found out left no request to sign in; only the client's next one did. The request is now made at once, so its bar and notification are too.
+  - The log says when and why a sign-in ended: what the NAS answered, or which of the broker's limits was reached. A session that reaches a limit is now also logged out on the NAS then, not at the client's next call.
+  - A request to sign in is kept for an hour instead of five minutes (`pending_seconds`), and Settings > Security can change it. A policy that names its own value keeps it. More than 24 hours is now refused.
+  - A call without `nas_name` uses the one NAS that is signed in to, or the only one there is. The first such call after a sign-in used to fail as if no device had been meant.
+  - The desktop app registers its name with Windows, which does not show notifications of an app it does not know; it flashes its taskbar button when a client starts waiting; and it announces each further client that waits, not only the first.
 - **A NAS with a self-signed certificate can be used by its IP address.** The certificate DSM makes for itself is issued to `synology`, so Settings refused it at any other address. Approving one now pins exactly that certificate by its SHA-256 fingerprint (`certificate_sha256` in the NAS's entry, in place of a file in `nas-certificates/`): the connection is refused before anything is sent if the NAS shows another one, and the name and end date in it are shown but no longer decide. The private-page level is now 9 and the app requires 9, so a rebuilt app offers Update Broker.
 - **Fixes taken from the original project** (atom2ueki/mcp-server-synology, up to 25 December 2026), rewritten to keep this fork's folder limits, time limits and sign-in rules. They were checked against stand-ins for the NAS, not a real one. The private-page level is now 7 and the app requires 7, so a rebuilt app offers Update Broker.
   - **`search_files` works on DSM 7.3.2.** It asked whether a search had finished with a `status` method that DSM does not have there (error 103). It now asks `list`, starts a search again when DSM drops it, reads every page of results and reports real sizes. The pattern is text the name must contain; the tool no longer promises wildcards, which DSM ignores.

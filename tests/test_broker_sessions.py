@@ -205,7 +205,7 @@ class TestPendingSignIn:
 
     def test_a_pending_request_holds_no_credential(self, manager):
         pending = manager.begin_pending("alice", "nas1")
-        assert set(vars(pending)) == {"request_id", "owner", "nas", "created_at", "expires_at"}
+        assert set(vars(pending)) == {"request_id", "owner", "nas", "created_at"}
 
 
 class TestLoginAttempts:

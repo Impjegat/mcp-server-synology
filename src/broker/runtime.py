@@ -76,11 +76,15 @@ class _ClientBridge:
             return None
         return SessionView(record.session_id, record.syno_token, record.generation)
 
-    def lost(self, base_url: str, generation: Optional[int]) -> None:
+    def lost(self, base_url: str, generation: Optional[int], reason: str = "") -> None:
         alias = self._alias(base_url)
-        if alias is not None:
-            # The NAS already says it is gone; there is nothing to log out.
-            self._runtime.sessions.invalidate(self._client.name, alias, generation)
+        if alias is None:
+            return
+        # The NAS already says it is gone; there is nothing to log out.
+        if self._runtime.sessions.refused_by_nas(self._client.name, alias, generation):
+            label = self._runtime.nas_label(alias)
+            text = f"{label} no longer accepts the sign-in of {self._client.name}"
+            activity.record(activity.BROKER, f"{text}: {reason}" if reason else text)
 
     def close(self, base_url: str, session_id: str, syno_token: Optional[str]) -> bool:
         alias = self._alias(base_url)
@@ -323,8 +327,11 @@ class BrokerRuntime:
         self._logout_in_background(record)
 
     def reap_expired(self) -> None:
-        """End, on the NAS, every session that has reached a deadline."""
+        """End, on the NAS, every session that has reached a deadline, and say so in the
+        owner's log."""
         for record in self.sessions.take_expired():
+            text = f"Signed {record.owner} out of {self.nas_label(record.nas)}: {record.ended}"
+            activity.record(activity.BROKER, text)
             self._logout_in_background(record)
 
     def revoke(self, client_id: str, nas: Optional[str] = None) -> int:

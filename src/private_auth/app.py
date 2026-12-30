@@ -108,7 +108,9 @@ MAX_JSON_BYTES = 64 * 1024
 #  11: The log says in plain words who did what, with each command folded away; Settings
 #      has a Devices and a Security tab, with each device's clients in its card; the
 #      Clients page shows a request to sign in as a bar and no longer has a State column.
-PRIVATE_PAGE_LEVEL = 11
+#  12: A client whose sign-in the NAS ended asks for a new one at once, the log says why a
+#      sign-in ended, and Settings says how long a request to sign in is kept.
+PRIVATE_PAGE_LEVEL = 12
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -1758,7 +1760,13 @@ class PrivateLoginApp:
         their absolute deadline soon, and how many client grants have ended or end
         within two weeks. It needs no owner session, so it still answers after the
         owner has been signed out, and for that reason it names no client, NAS or
-        session and says nothing a stranger on this machine could use."""
+        session and says nothing a stranger on this machine could use.
+
+        It also finishes off sessions that already reached a deadline (each once: logged,
+        and logged out on the NAS). Asking cannot end a session that still has time left."""
+        # The app asks every few seconds, so this happens when the deadline is reached and
+        # not at the client's next call.
+        self.runtime.reap_expired()
         counts = self.runtime.sessions.counts(ENDING_SOON_SECONDS)
         now = self._wall_clock()
         counts["grants_ending_soon"] = sum(
@@ -1915,6 +1923,7 @@ class PrivateLoginApp:
             + "<h2>NAS sessions</h2>"
             + number("End when unused for (minutes)", "idle_minutes", "1")
             + number("End after (hours)", "absolute_hours", "0.5")
+            + number("Keep a request to sign in for (minutes)", "pending_minutes", "1")
             + '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div>'
             '<div id="msg" class="note" role="status" hidden></div></form>'
             + self._passkeys_section(session)

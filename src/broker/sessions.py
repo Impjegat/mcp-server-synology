@@ -33,6 +33,8 @@ class SessionRecord:
     generation: int
     created_at: float
     last_used: float
+    # Why it ended, once a deadline has ended it: a sentence's end, for the owner's log.
+    ended: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -49,7 +51,6 @@ class PendingLogin:
     owner: str
     nas: str
     created_at: float
-    expires_at: float
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,13 @@ ATTEMPT_EXPIRED = "expired"  # unknown, expired, cancelled or replaced
 ATTEMPT_IN_PROGRESS = "in_progress"  # another attempt already holds it
 
 Key = Tuple[str, str]
+
+
+def _span(seconds: int) -> str:
+    for unit, name in ((3600, "h"), (60, "min")):
+        if seconds % unit == 0:
+            return f"{seconds // unit} {name}"
+    return f"{seconds} s"
 
 
 class SessionManager:
@@ -89,7 +97,8 @@ class SessionManager:
         self._expired: List[SessionRecord] = []
 
     def set_policy(self, policy: SessionPolicy) -> None:
-        """Change the lifetimes. Sessions already open are judged by the new ones from
+        """Change the lifetimes. Sessions already open, and requests to sign in already
+        waiting, are judged by the new ones from
         the next check, so shortening them can end a session at once, and lengthening
         them lets one run longer than it was promised. Only the owner's settings page
         calls this."""
@@ -99,16 +108,24 @@ class SessionManager:
 
     # -- internals ---------------------------------------------------------
 
-    def _is_expired(self, record: SessionRecord, now: float) -> bool:
-        return (
-            now - record.created_at >= self._policy.absolute_seconds
-            or now - record.last_used >= self._policy.idle_seconds
-        )
+    def _why_expired(self, record: SessionRecord, now: float) -> str:
+        """Which deadline `record` has reached, in words, or "" when it has reached none."""
+        if now - record.created_at >= self._policy.absolute_seconds:
+            return f"it reached its limit of {_span(self._policy.absolute_seconds)}"
+        if now - record.last_used >= self._policy.idle_seconds:
+            return f"it was not used for {_span(self._policy.idle_seconds)}"
+        return ""
 
     def _expire_locked(self, now: float) -> None:
-        for key in [k for k, r in self._sessions.items() if self._is_expired(r, now)]:
-            self._expired.append(self._sessions.pop(key))
-        for key in [k for k, p in self._pending.items() if p.expires_at <= now]:
+        for key, record in list(self._sessions.items()):
+            why = self._why_expired(record, now)
+            if why:
+                del self._sessions[key]
+                self._expired.append(replace(record, ended=why))
+        # Judged by the limit in force now, like a session, so that a change of it in
+        # Settings also holds for the requests already waiting.
+        kept = self._policy.pending_seconds
+        for key in [k for k, p in self._pending.items() if now - p.created_at >= kept]:
             del self._pending[key]
             self._attempts.pop(key, None)
 
@@ -211,6 +228,16 @@ class SessionManager:
             del self._sessions[key]
             return True
 
+    def refused_by_nas(self, owner: str, nas: str, generation: Optional[int]) -> bool:
+        """The NAS no longer accepts the session with `generation`: end it and ask the
+        owner to sign in again, in one step, so that the client's next call is not needed
+        for that. True if a session was removed; if none was, nothing is asked."""
+        with self._lock:
+            if not self.invalidate(owner, nas, generation):
+                return False
+            self.begin_pending(owner, nas)
+            return True
+
     def revoke(self, owner: str, nas: Optional[str] = None) -> List[SessionRecord]:
         """End every session of `owner` (or just the one for `nas`), and withdraw
         any sign-in still waiting for, or being made for, the same. A disconnect
@@ -304,7 +331,6 @@ class SessionManager:
                 owner=owner,
                 nas=nas,
                 created_at=now,
-                expires_at=now + self._policy.pending_seconds,
             )
             self._pending[key] = pending
             return pending

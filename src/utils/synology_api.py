@@ -84,7 +84,7 @@ def raise_if_authentication_required(code: Any) -> None:
     a new private login is needed: raise the typed error instead of letting a
     bare numeric code surface. A no-op in legacy mode and for any other code."""
     if config.auth_mode == "broker" and is_session_lost(code):
-        raise AuthenticationRequired()
+        raise AuthenticationRequired(dsm_code=code)
 
 
 def recover_session(

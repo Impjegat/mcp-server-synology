@@ -30,8 +30,9 @@ class SessionBridge(Protocol):
         signed in, expired, revoked). `touch` counts the call as use for the
         idle deadline; a status check passes False."""
 
-    def lost(self, base_url: str, generation: Optional[int]) -> None:
-        """DSM said the session with this `generation` is gone. A session that
+    def lost(self, base_url: str, generation: Optional[int], reason: str = "") -> None:
+        """DSM said the session with this `generation` is gone; `reason` is what it
+        said, for the owner's log. The owner is asked to sign in again. A session that
         has since been replaced by a newer login is left alone."""
 
     def close(self, base_url: str, session_id: str, syno_token: Optional[str]) -> bool:
