@@ -115,6 +115,20 @@ class TestAttention:
         assert not any(h.lower().startswith("access-control-") for h in response.headers)
 
     @pytest.mark.asyncio
+    async def test_asking_often_ends_nothing_early_and_finishes_a_past_session_once(self, private):
+        broker = private.broker
+        broker.sign_in("alice", "nas1")
+        async with private.client() as http:
+            for _ in range(5):
+                assert (await http.get("/attention")).json()["connected"] == 1
+            assert broker.logouts == []
+            broker.clock.advance(100)  # unused for as long as the policy allows
+            for _ in range(5):
+                assert (await http.get("/attention")).json()["connected"] == 0
+        assert broker.logged_out.wait(5)
+        assert len(broker.logouts) == 1
+
+    @pytest.mark.asyncio
     async def test_grants_that_end_within_two_weeks_are_counted(self, broker):
         import time
 

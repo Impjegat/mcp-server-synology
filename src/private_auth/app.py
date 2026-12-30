@@ -1760,9 +1760,12 @@ class PrivateLoginApp:
         their absolute deadline soon, and how many client grants have ended or end
         within two weeks. It needs no owner session, so it still answers after the
         owner has been signed out, and for that reason it names no client, NAS or
-        session and says nothing a stranger on this machine could use."""
-        # The app asks every few seconds, so a session that reached a deadline is ended on
-        # the NAS, and is in the log, when that happens and not at the client's next call.
+        session and says nothing a stranger on this machine could use.
+
+        It also finishes off sessions that already reached a deadline (each once: logged,
+        and logged out on the NAS). Asking cannot end a session that still has time left."""
+        # The app asks every few seconds, so this happens when the deadline is reached and
+        # not at the client's next call.
         self.runtime.reap_expired()
         counts = self.runtime.sessions.counts(ENDING_SOON_SECONDS)
         now = self._wall_clock()
