@@ -116,7 +116,20 @@ class TestReadingIt:
     def test_an_older_version_is_asked_for_and_a_refusal_is_not_a_timer(self, monkeypatch):
         minutes, nas = self.read(monkeypatch, dsm_error(104), dsm_ok({"timeout": 30}))
         assert minutes == 30 and nas.count(*TIMER) == 2
-        assert self.read(monkeypatch, dsm_error(105))[0] is None
+        for code in (102, 103, 105):
+            assert self.read(monkeypatch, dsm_error(code))[0] is None
+
+    @pytest.mark.parametrize("code", [100, 106, 117, 119, 407])
+    def test_another_error_is_no_answer_and_keeps_what_is_known(self, broker, monkeypatch, code):
+        nas = ScriptedNas({TIMER: dsm_error(code)}).install(monkeypatch)
+        IdentityLearner(
+            broker.nas_configs,
+            lambda *_: pytest.fail("nothing is to be saved"),
+            timer_reader=read_logout_timer,
+            background=False,
+        ).used("nas1", "SID", None)
+        assert nas.count(*TIMER) == 1
+        assert broker.nas_configs["nas1"]["logout_minutes"] == 15
 
     def test_what_is_no_number_of_minutes(self):
         for value in (None, "", "x", "-5", "²", 1.5, 65536, "9" * 5000):

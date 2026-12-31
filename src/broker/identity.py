@@ -24,6 +24,8 @@ Reader = Callable[[str, str, Optional[str], Any], Dict[str, str]]
 TimerReader = Callable[[str, str, Optional[str], Any], Optional[int]]
 
 _NO_SUCH_VERSION = 104
+# No such API, no such method, no permission: this account will not be told.
+_WILL_NOT_SAY = frozenset({102, 103, 105})
 # How often a session in use is asked for the timer, at most.
 _TIMER_EVERY_SECONDS = 60.0
 
@@ -32,7 +34,8 @@ def read_logout_timer(
     base_url: str, session_id: str, syno_token: Optional[str], verify_ssl: Any
 ) -> Optional[int]:
     """DSM's Logout timer in minutes, or None if the NAS answered without giving it (an
-    account that may not read it, for example). Raises if there was no answer."""
+    account that may not read it, for example). Raises if there was no answer, or an
+    error that says nothing about the timer."""
     from utils.synology_api import SynologyAPIClient
 
     api = SynologyAPIClient(base_url, session_id, verify_ssl, syno_token=syno_token)
@@ -43,10 +46,10 @@ def read_logout_timer(
             data = reply.get("data")
             return clean_minutes(data.get("timeout")) if isinstance(data, dict) else None
         code = (reply.get("error") or {}).get("code")
-        if not isinstance(code, int):
-            raise ConnectionError("no answer from the NAS")
-        if code != _NO_SUCH_VERSION:
+        if code in _WILL_NOT_SAY:
             return None
+        if code != _NO_SUCH_VERSION:
+            raise ConnectionError("the NAS did not answer the question")
     return None
 
 
@@ -96,6 +99,7 @@ class IdentityLearner:
         self._lock = threading.Lock()
         self._clock = clock
         self._timer_read: Dict[tuple, float] = {}  # (id, address) -> when it was last asked
+        self._silent: set = set()  # the ids of those that do not tell their timer
         self._known: set = set()  # (id, address) already read, or being read
 
     def signed_in(self, nas: str, session_id: str, syno_token: Optional[str]) -> None:
@@ -154,7 +158,8 @@ class IdentityLearner:
         except Exception as error:
             logger.warning("The NAS's Logout timer could not be read (%s)", type(error).__name__)
             return
-        if minutes is None:
+        if minutes is None and nas not in self._silent:
+            self._silent.add(nas)  # said once, not at every read
             logger.warning("The NAS does not tell this account its Logout timer")
         cfg = self._nas_configs.get(nas)
         if cfg is None or cfg["base_url"] != base_url or cfg.get("logout_minutes") == minutes:
