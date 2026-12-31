@@ -119,6 +119,8 @@ _SESSION_KEYS = {
     "owner_idle_seconds",
     "owner_absolute_seconds",
 }
+# Those of a NAS session that can be set for each NAS (`session.by_nas`), and at most.
+_NAS_SESSION_KEYS = {"absolute_seconds": 7 * 24 * 3600, "pending_seconds": 24 * 3600}
 _FOLDER_KEYS = {"path", "write", "delete"}
 _CLIENT_KEYS = {
     "token_sha256",
@@ -152,13 +154,25 @@ class SessionPolicy:
 
     The first three are for the NAS sessions the broker holds for its clients. The
     `owner_` pair is for the owner's own sign-in to the private page: how long it
-    stays signed in unused, and in all."""
+    stays signed in unused, and in all.
+
+    `by_nas` holds, by NAS id, the `absolute_seconds` and `pending_seconds` that are not
+    the same there as in general."""
 
     idle_seconds: int = 900
     absolute_seconds: int = 28800
     pending_seconds: int = 3600
     owner_idle_seconds: int = 600
     owner_absolute_seconds: int = 3600
+    by_nas: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+
+    def absolute_on(self, nas: str) -> int:
+        """The most a session on `nas` lasts, however much it is used."""
+        return self.by_nas.get(nas, {}).get("absolute_seconds", self.absolute_seconds)
+
+    def pending_on(self, nas: str) -> int:
+        """How long a request to sign in to `nas` is kept."""
+        return self.by_nas.get(nas, {}).get("pending_seconds", self.pending_seconds)
 
 
 @dataclass(frozen=True)
@@ -404,7 +418,7 @@ def parse_policy(
 
     session_data = data.get("session", {})
     _expect(isinstance(session_data, dict), "session: must be an object")
-    _check_keys("session", session_data, _SESSION_KEYS)
+    _check_keys("session", session_data, _SESSION_KEYS | {"by_nas"})
     defaults = SessionPolicy()
     values: Dict[str, int] = {}
     for key in _SESSION_KEYS:
@@ -434,7 +448,20 @@ def parse_policy(
         values["pending_seconds"] <= 24 * 3600,
         "session.pending_seconds may not exceed 24 hours",
     )
-    session = SessionPolicy(**values)
+    by_nas = session_data.get("by_nas", {})
+    _expect(isinstance(by_nas, dict), "session.by_nas: must be an object")
+    for nas, limits in by_nas.items():
+        _expect(nas in known_nas, "session.by_nas: names a NAS that is not configured")
+        _expect(isinstance(limits, dict), f"session.by_nas.{nas}: must be an object")
+        _check_keys(f"session.by_nas.{nas}", limits, set(_NAS_SESSION_KEYS))
+        for key, value in limits.items():
+            most = _NAS_SESSION_KEYS[key]
+            _expect(
+                isinstance(value, int) and not isinstance(value, bool) and 0 < value <= most,
+                f"session.by_nas.{nas}.{key}: must be a whole number of seconds, "
+                f"from 1 to {most}",
+            )
+    session = SessionPolicy(**values, by_nas={nas: dict(by_nas[nas]) for nas in by_nas})
 
     restricted_mode = data.get("restricted_mode")
     _expect(

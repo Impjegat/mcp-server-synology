@@ -112,7 +112,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      sign-in ended, and Settings says how long a request to sign in is kept.
 #  13: How long a NAS session may be unused is the NAS's own Logout timer, which Settings
 #      shows and no longer sets.
-PRIVATE_PAGE_LEVEL = 13
+#  14: Settings has a card for each NAS with its session times. The Logout timer in it can
+#      only be read, and is empty until a client has signed in there.
+PRIVATE_PAGE_LEVEL = 14
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -825,11 +827,13 @@ async function changeWith(path, body, note, buttons, same){
   if(!form) return;
   form.addEventListener('submit', event => {
     event.preventDefault();
-    const session = {};
+    const session = {}, nas_sessions = {};
     form.querySelectorAll('input[data-field]').forEach(input=>{
-      session[input.dataset.field] = input.value === '' ? null : Number(input.value);
+      const card = input.closest('[data-nas]');
+      const part = card ? (nas_sessions[card.dataset.nas] ||= {}) : session;
+      part[input.dataset.field] = input.value === '' ? null : Number(input.value);
     });
-    changeWith('/api/settings', {csrf: form.elements.csrf.value, proposal: {session}},
+    changeWith('/api/settings', {csrf: form.elements.csrf.value, proposal: {session, nas_sessions}},
       document.getElementById('msg'), [document.getElementById('save')]);
   });
 })();
@@ -1920,33 +1924,42 @@ class PrivateLoginApp:
             )
         view = self.settings.view()
 
-        def number(label: str, field: str, step: str) -> str:
+        def number(label: str, field: str, step: str, value: float, nas: str = "") -> str:
+            id_ = html.escape(f"{field}-{nas}" if nas else field)
             return (
-                f'<label for="{field}">{html.escape(label)}</label>'
-                f'<input id="{field}" type="number" min="0" step="{step}" '
-                f'data-field="{field}" value="{_number_text(view[field])}">'
+                f'<label for="{id_}">{html.escape(label)}</label>'
+                f'<input id="{id_}" type="number" min="0" step="{step}" '
+                f'data-field="{field}" value="{_number_text(value)}">'
             )
 
-        def unused_limit() -> str:
-            """Each NAS's own Logout timer, to read. The broker's limit can be set only
-            while there is a NAS whose timer is not known."""
-            label = "End when unused for (minutes)"
-            parts = []
-            for index, (name, minutes) in enumerate(view["logout_timers"]):
-                if minutes is not None:
-                    tip = (
-                        f"To change this value please go on the {name}, open the Control Panel > "
-                        "Security and change the value of the Logout timer."
-                    )
-                    parts.append(
-                        _titled(f"logout-{index}", label, tip)
-                        + f'<input id="logout-{index}" type="number" value="{minutes}" disabled>'
-                    )
-            if len(parts) < len(view["logout_timers"]) or not parts:
-                if parts:
-                    label = "End when unused for, on other devices (minutes)"
-                parts.append(number(label, "idle_minutes", "1"))
-            return "".join(parts)
+        def nas_card(nas: str, about: Dict[str, Any]) -> str:
+            """One NAS's session times. How long a session may be unused is the NAS's own
+            Logout timer as read at the last sign-in: empty before there was one, and set
+            in DSM only."""
+            name, minutes = about["label"], about["logout_minutes"]
+            tip = f"This fills in once a client has signed in to the {name}."
+            if minutes is not None:
+                tip = (
+                    f"To change this value please go on the {name}, open the Control Panel > "
+                    "Security and change the value of the Logout timer."
+                )
+            alias = html.escape(nas)
+            return (
+                f'<details class="client" data-nas="{alias}" open>'
+                f'<summary>{html.escape(name)}</summary><div class="body">'
+                + _titled(f"logout-{alias}", "End when unused for (minutes)", tip)
+                + f'<input id="logout-{alias}" type="number" '
+                f'value="{"" if minutes is None else minutes}" disabled>'
+                + number("End after (hours)", "absolute_hours", "0.5", about["absolute_hours"], nas)
+                + number(
+                    "Keep a request to sign in for (minutes)",
+                    "pending_minutes",
+                    "1",
+                    about["pending_minutes"],
+                    nas,
+                )
+                + "</div></details>"
+            )
 
         note = (
             ""
@@ -1959,12 +1972,20 @@ class PrivateLoginApp:
         security = (
             f'<form id="settings" class="narrow" method="post" action="/settings">'
             f"{_hidden(session.csrf_token)}<h2>This app</h2>"
-            + number("Sign out when unused for (minutes)", "owner_idle_minutes", "1")
-            + number("Sign out after (hours)", "owner_absolute_hours", "0.5")
+            + number(
+                "Sign out when unused for (minutes)",
+                "owner_idle_minutes",
+                "1",
+                view["owner_idle_minutes"],
+            )
+            + number(
+                "Sign out after (hours)",
+                "owner_absolute_hours",
+                "0.5",
+                view["owner_absolute_hours"],
+            )
             + "<h2>NAS sessions</h2>"
-            + unused_limit()
-            + number("End after (hours)", "absolute_hours", "0.5")
-            + number("Keep a request to sign in for (minutes)", "pending_minutes", "1")
+            + "".join(nas_card(nas, about) for nas, about in view["nas_sessions"].items())
             + '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div>'
             '<div id="msg" class="note" role="status" hidden></div></form>'
             + self._passkeys_section(session)

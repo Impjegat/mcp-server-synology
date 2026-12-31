@@ -339,6 +339,11 @@ class DeviceService:
         new = copy.deepcopy(base)
         if new.get("active_nas") == nas:  # left by an earlier version
             del new["active_nas"]
+        by_nas = (new.get("session") or {}).get("by_nas") or {}
+        if nas in by_nas:
+            del by_nas[nas]
+            if not by_nas:
+                del new["session"]["by_nas"]
         for name, client in (new.get("clients") or {}).items():
             if nas not in client.get("nas", []):
                 continue

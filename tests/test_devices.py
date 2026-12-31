@@ -425,12 +425,15 @@ class TestRemoving:
         world.broker.sign_in("alice", "nas2", session_id="GOES")
         waiting = world.broker.sessions.begin_pending("bob", "nas2")
         old = world.runtime.executor_for("alice")
+        times = {nas: {"absolute_hours": 4} for nas in ("nas1", "nas2")}
+        world.settings.commit(world.settings.prepare({"nas_sessions": times}).digest)
         assert world.do(action="remove", nas="nas2") == [
             "Remove Attic, with each client's folders and access there",
             "Sessions on Attic end",
         ]
         assert list(world.on_disk()) == ["nas1"]
         assert "nas2" not in json.dumps(world.policy())
+        assert world.policy()["session"]["by_nas"] == {"nas1": {"absolute_seconds": 14400}}
         assert world.broker.logged_out.wait(5)
         assert world.broker.logouts == [("https://attic.test:5001", "GOES")]
         assert world.runtime._verify_for("https://attic.test:5001") == own
@@ -680,7 +683,7 @@ class TestPolicyFile:
         document = world.policy()
         document["active_nas"] = "nas1"
         world.policy_file.write_text(json.dumps(document))
-        world.settings.commit(world.settings.prepare({"session": {"idle_minutes": 5}}).digest)
+        world.settings.commit(world.settings.prepare({"session": {"owner_idle_minutes": 5}}).digest)
         assert "active_nas" not in world.policy()
 
     @pytest.mark.parametrize(

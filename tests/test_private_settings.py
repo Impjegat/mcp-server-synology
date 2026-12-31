@@ -158,7 +158,17 @@ class TestPage:
             await sign_in(http)
             page = (await http.get("/settings")).text
 
-        assert 'data-field="idle_minutes" value="1.666667"' in page
+        assert "idle_minutes" not in page.replace("owner_idle_minutes", "")
+        security = page.split('id="panel-security"')[1]
+        cards = security.split('<details class="client" data-nas="')[1:]
+        assert [card.split('"')[0] for card in cards] == ["nas1", "nas2"]
+        for card in cards:
+            assert re.findall(
+                r'data-field="(\w+)" value="([^"]+)"', card.split("</details>")[0]
+            ) == [
+                ("absolute_hours", "0.277778"),
+                ("pending_minutes", "0.833333"),
+            ]
         assert 'data-field="owner_idle_minutes" value="10"' in page
         assert 'data-field="owner_absolute_hours" value="1"' in page
         # Each device's card holds every client, with its folders on that device.
@@ -287,7 +297,7 @@ class TestBegin:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            too_long = await begin(http, token, {"session": {"idle_minutes": 600}})
+            too_long = await begin(http, token, {"session": {"owner_idle_minutes": 600}})
             shape = await begin(http, token, {"deny_paths": []})
             client = await begin(http, token, {"clients": {"mallory": ALICE_WRITES}})
         for response in (too_long, shape, client):
@@ -326,7 +336,8 @@ class TestCommit:
                 http,
                 token,
                 {
-                    "session": {"idle_minutes": 1, "absolute_hours": 0.25},
+                    "session": {"owner_idle_minutes": 1},
+                    "nas_sessions": {"nas1": {"absolute_hours": 0.25, "pending_minutes": 5}},
                     "clients": {"alice": {"folders": {"nas1": [folder("/docs", True)]}}},
                 },
             )
@@ -335,7 +346,10 @@ class TestCommit:
         assert ALICE_CHANGE in done.json()["changes"]
         alice = rig.broker.runtime.policy.clients["alice"]
         assert WRITE_TOOLS <= alice.tools and alice.folders["nas1"] == ("/docs",)
-        assert rig.broker.runtime.policy.session.idle_seconds == 60
+        session = rig.broker.runtime.policy.session
+        assert session.owner_idle_seconds == 60
+        assert (session.absolute_on("nas1"), session.pending_on("nas1")) == (900, 300)
+        assert (session.absolute_on("nas2"), session.pending_on("nas2")) == (1000, 50)
         saved = rig.policy_on_disk()
         assert saved["clients"]["alice"]["folders"] == {"nas1": [folder("/docs", True)]}
         assert saved["restricted_mode"] is False and rig.restricted == [False]
@@ -390,7 +404,7 @@ class TestCommit:
         async with rig.client() as http:
             await sign_in(http)
             token = await csrf(http)
-            await begin(http, token, {"session": {"idle_minutes": 30}})  # a change is pending
+            await begin(http, token, {"session": {"owner_idle_minutes": 30}})  # a change is pending
             added = await http.post(
                 "/api/passkeys/begin", headers=JSON_HEADERS, json={"csrf": token}
             )
@@ -535,7 +549,7 @@ class TestNumberFields:
             await sign_in(http)
             page = (await http.get("/settings")).text
             shown = re.search(r'data-field="absolute_hours" value="([^"]+)"', page).group(1)
-            begun = await begin(
-                http, await csrf(http), {"session": {"absolute_hours": float(shown)}}
-            )
+            kept = re.search(r'data-field="pending_minutes" value="([^"]+)"', page).group(1)
+            times = {"absolute_hours": float(shown), "pending_minutes": float(kept)}
+            begun = await begin(http, await csrf(http), {"nas_sessions": {"nas1": times}})
         assert begun.json() == {"ok": True, "changes": []}
