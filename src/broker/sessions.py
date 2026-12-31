@@ -8,11 +8,15 @@
 # - A session ends at its idle deadline or its absolute deadline, whichever
 #   comes first. Using a session for a permitted call moves the idle deadline;
 #   nothing moves the absolute one, so restarting a client cannot extend it.
+# - The idle limit is the NAS's own Logout timer when that is known (`nas_idle_seconds`),
+#   and the policy's `idle_seconds` when it is not. A session that a running call is
+#   using is not idle, however long that call takes.
 # - Each login gets a new generation number, and numbers are never reused. A
 #   failure reported late by a request that used an older generation can
 #   therefore never end a newer login (`invalidate` checks it).
 # - A broker restart loses every session: nothing is stored to restore.
 
+import contextlib
 import itertools
 import secrets
 import threading
@@ -81,6 +85,8 @@ def _span(seconds: int) -> str:
 class SessionManager:
     def __init__(self, policy: SessionPolicy, *, clock: Callable[[], float] = time.monotonic):
         self._policy = policy
+        # What the NAS itself allows a session to be unused, or None if not known.
+        self.nas_idle_seconds: Callable[[str], Optional[int]] = lambda nas: None
         self._clock = clock
         self._lock = threading.RLock()
         self._sessions: Dict[Key, SessionRecord] = {}
@@ -93,6 +99,8 @@ class SessionManager:
         # nothing to adopt it.
         self._attempts: Dict[Key, int] = {}
         self._attempt_ids = itertools.count(1)
+        # When each call that is running now began, by owner.
+        self._running: Dict[str, List[float]] = {}
         # Sessions that ended on a deadline, waiting for their remote logout.
         self._expired: List[SessionRecord] = []
 
@@ -108,12 +116,19 @@ class SessionManager:
 
     # -- internals ---------------------------------------------------------
 
+    def _in_use(self, record: SessionRecord) -> bool:
+        """Whether a call that is running now has used `record`."""
+        return any(record.last_used >= began for began in self._running.get(record.owner, ()))
+
     def _why_expired(self, record: SessionRecord, now: float) -> str:
         """Which deadline `record` has reached, in words, or "" when it has reached none."""
         if now - record.created_at >= self._policy.absolute_seconds:
             return f"it reached its limit of {_span(self._policy.absolute_seconds)}"
-        if now - record.last_used >= self._policy.idle_seconds:
-            return f"it was not used for {_span(self._policy.idle_seconds)}"
+        by_nas = self.nas_idle_seconds(record.nas)
+        idle = by_nas or self._policy.idle_seconds
+        if now - record.last_used >= idle and not self._in_use(record):
+            whose = ", which is the Logout timer of the NAS" if by_nas else ""
+            return f"it was not used for {_span(idle)}{whose}"
         return ""
 
     def _expire_locked(self, now: float) -> None:
@@ -216,6 +231,29 @@ class SessionManager:
                 self._sessions[key] = record
             return record
 
+    @contextlib.contextmanager
+    def call_running(self, owner: str) -> Iterator[List[SessionRecord]]:
+        """Around one call of `owner`: the sessions it uses are in use until it is done,
+        and their idle time starts then. Gives a list that holds them once it is done."""
+        used: List[SessionRecord] = []
+        with self._lock:
+            began = self._clock()
+            # One that was already unused for too long is not revived by this call.
+            self._expire_locked(began)
+            self._running.setdefault(owner, []).append(began)
+        try:
+            yield used
+        finally:
+            with self._lock:
+                now = self._clock()
+                for key, record in list(self._sessions.items()):
+                    if record.owner == owner and record.last_used >= began:
+                        self._sessions[key] = replace(record, last_used=now)
+                        used.append(record)
+                self._running[owner].remove(began)
+                if not self._running[owner]:
+                    del self._running[owner]
+
     def invalidate(self, owner: str, nas: str, generation: Optional[int]) -> bool:
         """End the session, but only if it is still the one with `generation`.
         A failure reported late by a request on an older login leaves a newer
@@ -277,7 +315,11 @@ class SessionManager:
                 view[nas] = {
                     "connected": True,
                     "idle_seconds_left": max(
-                        0, int(self._policy.idle_seconds - (now - record.last_used))
+                        0,
+                        int(
+                            (self.nas_idle_seconds(nas) or self._policy.idle_seconds)
+                            - (now - record.last_used)
+                        ),
                     ),
                     "absolute_seconds_left": max(
                         0, int(self._policy.absolute_seconds - (now - record.created_at))

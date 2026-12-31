@@ -445,6 +445,7 @@ class DeviceService:
             changes += [f"{label}: address {fields['host']}, port {fields['port']}", *about]
             # Another address may be another NAS: it is asked again at the next sign-in.
             fields.update(ca_file=None, certificate_sha256=None, model=None, hostname=None)
+            fields.update(logout_minutes=None)
             changes.append(f"Sessions on {label} end")
         if fields["name"] != (_called(now) or UNNAMED):
             changes.append(f"{label}: called {fields['name']}")

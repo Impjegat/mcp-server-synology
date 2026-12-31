@@ -20,7 +20,7 @@ from auth import register_secret_source
 from broker.bridge import SessionBridge, SessionView
 from broker.policy import ClientPolicy, Policy
 from broker.sessions import LoginAttempt, SessionManager, SessionRecord
-from nas_names import UNNAMED, nas_labels, resolve_nas
+from nas_names import UNNAMED, clean_minutes, nas_labels, resolve_nas
 from tool_catalog import title_for
 
 logger = logging.getLogger(__name__)
@@ -112,12 +112,15 @@ class BrokerRuntime:
         self._set_restricted_mode = restricted_mode_setter
         self.sessions = sessions
         self._nas_configs = nas_configs
+        sessions.nas_idle_seconds = self.nas_idle_seconds
         self._remote_logout = remote_logout or _default_remote_logout(self._verify_for)
         self._verify_ssl = verify_ssl
         # How to verify an address a NAS used to have, for the logouts still to be made there.
         self._former: Dict[str, Any] = {}
         self._executor_factory = executor_factory
         self._executors: Dict[str, Any] = {}
+        # Told of each session a call has just used, by NAS (see `IdentityLearner.used`).
+        self.on_used: Optional[Callable[[str, str, Optional[str]], None]] = None
         self._lock = threading.Lock()
         # Session ids held here are not in any SynologyAuth, so the redaction
         # that masks them from logs and tool output has to be told about them.
@@ -213,13 +216,17 @@ class BrokerRuntime:
                 logger.warning("A call is missing from the log (%s)", type(error).__name__)
 
         try:
-            result = await executor._call_tool(name, arguments)
+            with self.sessions.call_running(client_id) as used:
+                result = await executor._call_tool(name, arguments)
         except MCPError:
             note("Asked for a tool that does not exist", True)
             raise
         except asyncio.CancelledError:
             note(f'"{title_for(name) or name[:80]}" was stopped before it finished', True)
             raise
+        if self.on_used is not None:
+            for record in used:
+                self.on_used(record.nas, record.session_id, record.syno_token)
         said = next((c.text for c in result.content if isinstance(c, types.TextContent)), "")
         note(*activity.outcome(name, device, bool(result.is_error), said))
         return result
@@ -253,6 +260,12 @@ class BrokerRuntime:
             return self._nas_configs[nas]
         except KeyError:
             raise ValueError(f"No NAS named {nas!r} is configured") from None
+
+    def nas_idle_seconds(self, nas: str) -> Optional[int]:
+        """How long the NAS lets a session be unused (its Logout timer), or None if it
+        has not said."""
+        minutes = clean_minutes(self._nas_configs.get(nas, {}).get("logout_minutes"))
+        return None if minutes is None else minutes * 60
 
     def account_for(self, client_id: str, nas: str) -> str:
         """The NAS account `client_id` signed in to `nas` with last, else the one

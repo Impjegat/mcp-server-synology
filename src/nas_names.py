@@ -37,6 +37,15 @@ def clean_account(value: Any) -> str:
     return text if len(text) <= MAX_ACCOUNT_LENGTH and text.isprintable() else ""
 
 
+def clean_minutes(value: Any) -> Optional[int]:
+    """`value` as DSM's Logout timer, in minutes, or None if it cannot be one."""
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        value = int(value[:9])
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1 <= value <= 65535 else None
+
+
 def _host(cfg: Mapping[str, Any]) -> str:
     try:
         return urlsplit(str(cfg.get("base_url") or "")).hostname or ""

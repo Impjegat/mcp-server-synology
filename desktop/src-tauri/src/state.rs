@@ -43,8 +43,8 @@ pub const START_DEADLINE_SECONDS: u64 = 60;
 /// 9: a self-signed certificate refused at the NAS's IP address; 10: write and delete
 /// access per client only, one account and one NAS at a time; 11: a log in technical
 /// words that could not be copied from; 12: no request to sign in when the NAS ended a
-/// session). A broker that reports less, or none, is older.
-pub const REQUIRED_LEVEL: u32 = 12;
+/// session; 13: an unused limit of its own beside the NAS's Logout timer). A broker that reports less, or none, is older.
+pub const REQUIRED_LEVEL: u32 = 13;
 
 /// The commit this app was built from: the broker version "Update Broker" fetches.
 pub const BROKER_COMMIT: &str = env!("BROKER_COMMIT");

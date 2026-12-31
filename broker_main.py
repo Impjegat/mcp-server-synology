@@ -221,7 +221,7 @@ def serve(args: argparse.Namespace) -> int:
 
     import uvicorn
 
-    from broker.identity import IdentityLearner
+    from broker.identity import IdentityLearner, read_logout_timer
     from broker.policy import PolicyError, load_policy
     from broker.runtime import BrokerRuntime
     from broker.server import create_broker_app
@@ -305,7 +305,10 @@ def serve(args: argparse.Namespace) -> int:
     store = PolicyStore(policy_path, known_nas=config.nas_configs, known_tools=known_tools)
     settings = SettingsService(store, runtime, registry._is_tool_allowed)
     devices = DeviceService(config, store, runtime, settings=settings)
-    learner = IdentityLearner(config.nas_configs, config.save_nas_identity)
+    learner = IdentityLearner(
+        config.nas_configs, config.save_nas_identity, timer_reader=read_logout_timer
+    )
+    runtime.on_used = learner.used
     private_server = (
         _start_private_login(
             runtime,

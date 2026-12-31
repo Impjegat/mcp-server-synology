@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 
-from nas_names import clean_account, clean_name
+from nas_names import clean_account, clean_minutes, clean_name
 from utils.nas_tls import pin_for
 
 # Setup logger
@@ -186,6 +186,8 @@ SETTINGS_JSON_EXAMPLE = """
 
 # What a NAS is called (see nas_names.py). None is a credential.
 _IDENTITY_FIELDS = ("name", "model", "hostname")
+# The NAS's own Logout timer in minutes, as it said at the last sign-in.
+_TIMER_FIELD = "logout_minutes"
 
 
 class SynologyConfig:
@@ -516,17 +518,20 @@ class SynologyConfig:
             self.nas_configs[nas_name]["device_id"] = device_id
         return True
 
-    def save_nas_identity(self, nas_name: str, fields: Dict[str, str]) -> bool:
-        """Write what a NAS is called (`name`, `model`, `hostname`) into its entry in
-        settings.json, read fresh from disk so everything else in the file survives.
-        Never a credential, so broker mode may do it. Returns whether it was saved."""
-        if set(fields) - set(_IDENTITY_FIELDS):
-            raise ValueError("only a NAS's name, model and host name are saved here")
+    def save_nas_identity(self, nas_name: str, fields: Dict[str, Any]) -> bool:
+        """Write what a NAS said of itself (what it is called, and its `logout_minutes`)
+        into its entry in settings.json, read fresh from disk so everything else in the
+        file survives. A field given as None is taken out. Never a credential, so broker
+        mode may do it. Returns whether it was saved."""
+        if set(fields) - {*_IDENTITY_FIELDS, _TIMER_FIELD}:
+            raise ValueError("only what a NAS said of itself is saved here")
         with self._settings_lock:
             try:
                 data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 entry = data["synology"][nas_name]
                 entry.update(fields)
+                for key in [key for key in fields if fields[key] is None]:
+                    del entry[key]
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 return False
             return self._atomic_write_settings(data)
@@ -561,6 +566,9 @@ class SynologyConfig:
             for key in _IDENTITY_FIELDS
             if clean_name(nas_info.get(key))
         }
+        minutes = clean_minutes(nas_info.get(_TIMER_FIELD))
+        if minutes is not None:
+            extras[_TIMER_FIELD] = minutes
         fingerprint = nas_info.get("certificate_sha256")
         if fingerprint:
             # Kept even if it is no fingerprint: every connection then fails, instead of
@@ -601,7 +609,8 @@ class SynologyConfig:
         not, nothing changed."""
         if self.auth_mode != AUTH_MODE_BROKER:
             raise ValueError("NAS units are changed this way in broker mode only")
-        allowed = {"host", "port", "username", "ca_file", "certificate_sha256", *_IDENTITY_FIELDS}
+        allowed = {"host", "port", "username", "ca_file", "certificate_sha256"}
+        allowed |= {*_IDENTITY_FIELDS, _TIMER_FIELD}
         if fields is not None and set(fields) - allowed:
             raise ValueError("a NAS entry has no such setting")
         with self._settings_lock:
