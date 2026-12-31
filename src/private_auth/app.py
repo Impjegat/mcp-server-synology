@@ -110,7 +110,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      Clients page shows a request to sign in as a bar and no longer has a State column.
 #  12: A client whose sign-in the NAS ended asks for a new one at once, the log says why a
 #      sign-in ended, and Settings says how long a request to sign in is kept.
-PRIVATE_PAGE_LEVEL = 12
+#  13: How long a NAS session may be unused is the NAS's own Logout timer, which Settings
+#      shows and no longer sets.
+PRIVATE_PAGE_LEVEL = 13
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -277,6 +279,12 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 body.bare button{width:100%;margin:0}
 form.inline{display:inline}
 form.narrow,.narrow{max-width:26rem}
+.titled{display:flex;align-items:center;gap:.4rem;margin:.9rem 0 .25rem;position:relative}
+.titled label{margin:0}
+.info{flex:none;width:1.05rem;height:1.05rem;border:1px solid var(--muted);border-radius:50%;color:var(--muted);font:600 .7rem/1rem Georgia,serif;text-align:center;cursor:help}
+.info:hover,.info:focus-visible{border-color:var(--accent);color:var(--accent);outline:none}
+.info:hover::after,.info:focus-visible::after{content:attr(data-tip);position:absolute;left:0;bottom:calc(100% + .35rem);z-index:1;max-width:100%;padding:.4rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);font:400 .75rem/1.4 "Segoe UI",system-ui,sans-serif;text-align:left}
+input:disabled{background:var(--panel);color:var(--muted)}
 .wide{max-width:45rem}
 .bar{display:flex;gap:.5rem;margin-top:1rem}
 .row{display:flex;flex-wrap:wrap;gap:0 .75rem}
@@ -1211,6 +1219,18 @@ def _login_fields(accounts: Sequence[str] = (), chosen: str = "") -> str:
     )
 
 
+def _titled(field: str, label: str, tip: str) -> str:
+    """The title of the field with id `field`, and beside it an "i" whose tooltip is
+    `tip`. Every tooltip that explains a field is made here, so that all look the same:
+    smaller than the title, and shown on pointing at the "i" or reaching it by keyboard."""
+    label, tip = html.escape(label), html.escape(tip)
+    return (
+        f'<div class="titled"><label for="{field}">{label}</label>'
+        f'<span class="info" tabindex="0" role="note" aria-label="{tip}" data-tip="{tip}">i</span>'
+        "</div>"
+    )
+
+
 def _notice(text: str, error: bool = False) -> str:
     return f'<p class="note{" error" if error else ""}" role="status">{html.escape(text)}</p>'
 
@@ -1907,6 +1927,27 @@ class PrivateLoginApp:
                 f'data-field="{field}" value="{_number_text(view[field])}">'
             )
 
+        def unused_limit() -> str:
+            """Each NAS's own Logout timer, to read. The broker's limit can be set only
+            while there is a NAS whose timer is not known."""
+            label = "End when unused for (minutes)"
+            parts = []
+            for index, (name, minutes) in enumerate(view["logout_timers"]):
+                if minutes is not None:
+                    tip = (
+                        f"To change this value please go on the {name}, open the Control Panel > "
+                        "Security and change the value of the Logout timer."
+                    )
+                    parts.append(
+                        _titled(f"logout-{index}", label, tip)
+                        + f'<input id="logout-{index}" type="number" value="{minutes}" disabled>'
+                    )
+            if len(parts) < len(view["logout_timers"]) or not parts:
+                if parts:
+                    label = "End when unused for, on other devices (minutes)"
+                parts.append(number(label, "idle_minutes", "1"))
+            return "".join(parts)
+
         note = (
             ""
             if self.settings.writable()
@@ -1921,7 +1962,7 @@ class PrivateLoginApp:
             + number("Sign out when unused for (minutes)", "owner_idle_minutes", "1")
             + number("Sign out after (hours)", "owner_absolute_hours", "0.5")
             + "<h2>NAS sessions</h2>"
-            + number("End when unused for (minutes)", "idle_minutes", "1")
+            + unused_limit()
             + number("End after (hours)", "absolute_hours", "0.5")
             + number("Keep a request to sign in for (minutes)", "pending_minutes", "1")
             + '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div>'

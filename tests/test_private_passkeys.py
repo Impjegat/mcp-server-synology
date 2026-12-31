@@ -643,3 +643,5 @@ ROUTES_AT_LEVEL[10] = ROUTES_AT_LEVEL[9] | {"GET /static/account.js"}
 ROUTES_AT_LEVEL[11] = ROUTES_AT_LEVEL[10] | {"GET /static/tabs.js"}
 # Level 12 (a request to sign in as soon as the NAS ends a session) added none.
 ROUTES_AT_LEVEL[12] = ROUTES_AT_LEVEL[11]
+# Level 13: how long a NAS session may be unused is the NAS's own Logout timer.
+ROUTES_AT_LEVEL[13] = ROUTES_AT_LEVEL[12]

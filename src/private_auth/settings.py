@@ -182,6 +182,13 @@ def apply_proposal(
                     f"{label}: must be between {_seconds_text(least)} and {_seconds_text(most)}"
                 )
             session[key] = seconds
+        # The page leaves the unused limit out when every NAS has its own: it must not
+        # then stand in the way of a shorter limit in all.
+        if "idle_minutes" not in session_in:
+            idle = session.get("idle_seconds", SessionPolicy().idle_seconds)
+            total = session.get("absolute_seconds", SessionPolicy().absolute_seconds)
+            if isinstance(idle, int) and isinstance(total, int) and idle > total:
+                session["idle_seconds"] = total
 
     clients_in = proposal.get("clients", {})
     if not isinstance(clients_in, dict):
@@ -363,6 +370,11 @@ class SettingsService:
             "idle_minutes": session.idle_seconds / 60,
             "absolute_hours": session.absolute_seconds / 3600,
             "pending_minutes": session.pending_seconds / 60,
+            # Per NAS in use: what it is called and its Logout timer, None if not known.
+            "logout_timers": [
+                (label, seconds // 60 if (seconds := self._runtime.nas_idle_seconds(nas)) else None)
+                for nas, label in self._runtime.nas_labels().items()
+            ],
             "clients": clients,
             "restricted_mode": policy.restricted_mode,
         }
