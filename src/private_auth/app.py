@@ -1927,25 +1927,26 @@ class PrivateLoginApp:
                 f'data-field="{field}" value="{_number_text(view[field])}">'
             )
 
-        def unused_limit() -> str:
-            """Each NAS's own Logout timer, to read. The broker's limit can be set only
-            while there is a NAS whose timer is not known."""
-            label = "End when unused for (minutes)"
-            parts = []
-            for index, (name, minutes) in enumerate(view["logout_timers"]):
+        def unused_limits() -> str:
+            """Each NAS's own Logout timer as read at the last sign-in, empty until there
+            was one. It is only ever set in DSM."""
+            timers, parts = view["logout_timers"], []
+            for index, (name, minutes) in enumerate(timers):
+                # With one NAS there is nothing to tell apart.
+                title = "End when unused for (minutes)"
+                if len(timers) > 1:
+                    title = f"{name}: end when unused for (minutes)"
+                tip = f"This fills in once a client has signed in to the {name}."
                 if minutes is not None:
                     tip = (
                         f"To change this value please go on the {name}, open the Control Panel > "
                         "Security and change the value of the Logout timer."
                     )
-                    parts.append(
-                        _titled(f"logout-{index}", label, tip)
-                        + f'<input id="logout-{index}" type="number" value="{minutes}" disabled>'
-                    )
-            if len(parts) < len(view["logout_timers"]) or not parts:
-                if parts:
-                    label = "End when unused for, on other devices (minutes)"
-                parts.append(number(label, "idle_minutes", "1"))
+                parts.append(
+                    _titled(f"logout-{index}", title, tip)
+                    + f'<input id="logout-{index}" type="number" '
+                    f'value="{"" if minutes is None else minutes}" disabled>'
+                )
             return "".join(parts)
 
         note = (
@@ -1962,7 +1963,7 @@ class PrivateLoginApp:
             + number("Sign out when unused for (minutes)", "owner_idle_minutes", "1")
             + number("Sign out after (hours)", "owner_absolute_hours", "0.5")
             + "<h2>NAS sessions</h2>"
-            + unused_limit()
+            + unused_limits()
             + number("End after (hours)", "absolute_hours", "0.5")
             + number("Keep a request to sign in for (minutes)", "pending_minutes", "1")
             + '<div class="bar"><button id="save" type="submit" class="primary">Save</button></div>'
