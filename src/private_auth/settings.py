@@ -59,15 +59,12 @@ _SESSION_FIELDS: Dict[str, Tuple[str, int, int, int, str]] = {
         _DAY,
         "Sign out of this page after",
     ),
-    "idle_minutes": (
-        "idle_seconds",
-        60,
-        60,
-        7 * _DAY,
-        "End a NAS session after being unused for",
-    ),
-    "absolute_hours": ("absolute_seconds", 3600, 300, 7 * _DAY, "End a NAS session after"),
-    "pending_minutes": ("pending_seconds", 60, 60, _DAY, "Keep a request to sign in for"),
+}
+# The same, for each NAS (`session.by_nas`); the label follows what the NAS is called.
+# How long a session may be unused is not here: that is the NAS's own Logout timer.
+_NAS_SESSION_FIELDS: Dict[str, Tuple[str, int, int, int, str]] = {
+    "absolute_hours": ("absolute_seconds", 3600, 300, 7 * _DAY, "end a session after"),
+    "pending_minutes": ("pending_seconds", 60, 60, _DAY, "keep a request to sign in for"),
 }
 _MAX_FOLDERS = 50
 _MAX_FOLDER_LENGTH = 1024
@@ -80,6 +77,53 @@ def _seconds_text(seconds: int) -> str:
     if seconds % 60 == 0:
         return f"{seconds // 60} min"
     return f"{seconds} s"
+
+
+def _seconds(value: Any, unit: int, least: int, most: int, label: str) -> int:
+    """A number typed for a setting, in seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SettingsError(f"{label}: enter a number")
+    seconds = round(value * unit)
+    if not least <= seconds <= most:
+        raise SettingsError(
+            f"{label}: must be between {_seconds_text(least)} and {_seconds_text(most)}"
+        )
+    return seconds
+
+
+def _nas_seconds(document: Mapping[str, Any], nas: str, key: str) -> int:
+    """What a policy document says of `key` on one NAS: its own value, else the general
+    one, else the default."""
+    session = document.get("session") or {}
+    general = session.get(key, getattr(SessionPolicy(), key))
+    return ((session.get("by_nas") or {}).get(nas) or {}).get(key, general)
+
+
+def _apply_nas_sessions(
+    new: Dict[str, Any], given: Any, nas_label: Callable[[str], str], known_nas: Container[str]
+) -> None:
+    """Put `{nas: {field: number}}` into the policy document `new`. A value that is
+    already in force is not written, so a NAS that was never changed follows the general
+    one."""
+    if not isinstance(given, dict):
+        raise SettingsError("NAS sessions: an unexpected setting was given")
+    for nas, fields in given.items():
+        if not isinstance(fields, dict) or set(fields) - set(_NAS_SESSION_FIELDS):
+            raise SettingsError("NAS sessions: an unexpected setting was given")
+        if nas not in known_nas:
+            # A page opened before the owner removed that NAS.
+            raise SettingsError("A device was removed meanwhile. Reload this page.")
+        for field, value in fields.items():
+            key, unit, least, most, label = _NAS_SESSION_FIELDS[field]
+            now = _nas_seconds(new, nas, key)
+            # What the page showed is sent back with it, also when a policy written by
+            # hand has a value that the page would not take.
+            typed = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if typed and round(value * unit) == now:
+                continue
+            seconds = _seconds(value, unit, least, most, f"{nas_label(nas)}: {label}")
+            session = new.setdefault("session", {})
+            session.setdefault("by_nas", {}).setdefault(nas, {})[key] = seconds
 
 
 def _tools_anywhere(entry: Mapping[str, Any]) -> set:
@@ -158,10 +202,10 @@ def apply_proposal(
     """The policy document with `proposal` applied, as a new dict; `document` is not
     changed. Raises `SettingsError` for anything the page may not change.
 
-    `proposal` is `{"session": {...}, "clients": {name: {"folders": {nas: [{"path": str,
+    `proposal` is `{"session": {...}, "nas_sessions": {nas: {...}}, "clients": {name: {"folders": {nas: [{"path": str,
     "write": bool, "delete": bool}]}}}}`, every part optional. A NAS of `known_nas` that
     the client does not have yet is given to it with its first folder there."""
-    if not isinstance(proposal, dict) or set(proposal) - {"session", "clients"}:
+    if not isinstance(proposal, dict) or set(proposal) - {"session", "nas_sessions", "clients"}:
         raise SettingsError("the change is not in the expected shape")
     new = copy.deepcopy(dict(document))
 
@@ -173,22 +217,9 @@ def apply_proposal(
         if not isinstance(session, dict):
             raise SettingsError("session: the policy's session section is not an object")
         for field, value in session_in.items():
-            key, unit, least, most, label = _SESSION_FIELDS[field]
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise SettingsError(f"{label}: enter a number")
-            seconds = round(value * unit)
-            if not least <= seconds <= most:
-                raise SettingsError(
-                    f"{label}: must be between {_seconds_text(least)} and {_seconds_text(most)}"
-                )
-            session[key] = seconds
-        # The page leaves the unused limit out when every NAS has its own: it must not
-        # then stand in the way of a shorter limit in all.
-        if "idle_minutes" not in session_in:
-            idle = session.get("idle_seconds", SessionPolicy().idle_seconds)
-            total = session.get("absolute_seconds", SessionPolicy().absolute_seconds)
-            if isinstance(idle, int) and isinstance(total, int) and idle > total:
-                session["idle_seconds"] = total
+            session[_SESSION_FIELDS[field][0]] = _seconds(value, *_SESSION_FIELDS[field][1:])
+
+    _apply_nas_sessions(new, proposal.get("nas_sessions", {}), nas_label, known_nas)
 
     clients_in = proposal.get("clients", {})
     if not isinstance(clients_in, dict):
@@ -276,6 +307,16 @@ def describe_changes(
         after = new_session.get(key, getattr(defaults, key))
         if before != after:
             lines.append(f"{label} {_seconds_text(after)} (was {_seconds_text(before)})")
+
+    named = {nas: None for each in (old_session, new_session) for nas in (each.get("by_nas") or {})}
+    for nas in named:
+        for key, _, _, _, label in _NAS_SESSION_FIELDS.values():
+            before, after = _nas_seconds(old, nas, key), _nas_seconds(new, nas, key)
+            if before != after:
+                lines.append(
+                    f"{nas_label(nas)}: {label} {_seconds_text(after)} "
+                    f"(was {_seconds_text(before)})"
+                )
 
     old_clients, new_clients = old.get("clients") or {}, new.get("clients") or {}
     for name, entry in new_clients.items():
@@ -367,14 +408,18 @@ class SettingsService:
         return {
             "owner_idle_minutes": session.owner_idle_seconds / 60,
             "owner_absolute_hours": session.owner_absolute_seconds / 3600,
-            "idle_minutes": session.idle_seconds / 60,
-            "absolute_hours": session.absolute_seconds / 3600,
-            "pending_minutes": session.pending_seconds / 60,
-            # Per NAS in use: what it is called and its Logout timer, None if not known.
-            "logout_timers": [
-                (label, seconds // 60 if (seconds := self._runtime.nas_idle_seconds(nas)) else None)
+            # Per NAS in use, by id: what it is called, its Logout timer in minutes (None
+            # until a client has signed in there), and the limits that can be changed.
+            "nas_sessions": {
+                nas: {
+                    "label": label,
+                    "logout_minutes": None if idle is None else idle // 60,
+                    "absolute_hours": session.absolute_on(nas) / 3600,
+                    "pending_minutes": session.pending_on(nas) / 60,
+                }
                 for nas, label in self._runtime.nas_labels().items()
-            ],
+                for idle in [self._runtime.nas_idle_seconds(nas)]
+            },
             "clients": clients,
             "restricted_mode": policy.restricted_mode,
         }

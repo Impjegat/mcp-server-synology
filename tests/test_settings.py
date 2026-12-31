@@ -84,18 +84,22 @@ class TestSessionTimes:
         new = apply(
             {
                 "session": {
-                    "idle_minutes": 30,
-                    "absolute_hours": 4,
-                    "pending_minutes": 120,
                     "owner_idle_minutes": 5,
                     "owner_absolute_hours": 1.5,
-                }
+                },
+                "nas_sessions": {
+                    "nas1": {"absolute_hours": 4, "pending_minutes": 120},
+                    # What is in force there already is not written.
+                    "nas2": {"absolute_hours": 8, "pending_minutes": 5},
+                },
             }
         )
         assert new["session"] == {
-            "idle_seconds": 1800,
-            "absolute_seconds": 14400,
-            "pending_seconds": 7200,
+            "idle_seconds": 900,
+            "by_nas": {
+                "nas1": {"absolute_seconds": 14400, "pending_seconds": 7200},
+                "nas2": {"pending_seconds": 300},
+            },
             "owner_idle_seconds": 300,
             "owner_absolute_seconds": 5400,
         }
@@ -103,37 +107,53 @@ class TestSessionTimes:
     def test_the_document_given_is_not_changed(self):
         original = base_document()
         before = copy.deepcopy(original)
-        apply_proposal(original, {"session": {"idle_minutes": 5}}, restricted_allows=allows)
+        apply_proposal(original, {"session": {"owner_idle_minutes": 5}}, restricted_allows=allows)
         assert original == before
 
     @pytest.mark.parametrize(
         "field, value",
         [
-            ("idle_minutes", 0),
-            ("idle_minutes", 7 * 24 * 60 + 1),
-            ("absolute_hours", 0),
-            ("absolute_hours", 24 * 7 + 1),
             ("owner_idle_minutes", 0),
             ("owner_absolute_hours", 25),
-            ("pending_minutes", 0),
-            ("pending_minutes", 24 * 60 + 1),
-            ("idle_minutes", True),
-            ("idle_minutes", "30"),
-            ("idle_minutes", None),
-            ("idle_minutes", [30]),
+            ("owner_idle_minutes", True),
+            ("owner_idle_minutes", "30"),
+            ("owner_idle_minutes", None),
+            ("owner_idle_minutes", [30]),
         ],
     )
     def test_a_value_out_of_range_or_not_a_number_is_refused(self, field, value):
         with pytest.raises(SettingsError):
             apply({"session": {field: value}})
 
+    @pytest.mark.parametrize(
+        "field, value",
+        [
+            ("absolute_hours", 0),
+            ("absolute_hours", 24 * 7 + 1),
+            ("pending_minutes", 0),
+            ("pending_minutes", 24 * 60 + 1),
+            ("pending_minutes", True),
+            ("pending_minutes", None),
+            ("pending_minutes", "30"),
+            ("idle_minutes", 30),  # the NAS's own Logout timer: to read only
+        ],
+    )
+    def test_the_same_for_the_times_of_one_nas(self, field, value):
+        with pytest.raises(SettingsError):
+            apply({"nas_sessions": {"nas1": {field: value}}})
+
+    @pytest.mark.parametrize("given", [[], {"nas1": 5}, {"nas9": {"absolute_hours": 4}}])
+    def test_nas_sessions_in_another_shape_or_for_an_unknown_nas_are_refused(self, given):
+        with pytest.raises(SettingsError):
+            apply({"nas_sessions": given})
+
     def test_the_message_names_the_setting_and_never_repeats_the_value(self):
         with pytest.raises(SettingsError) as error:
-            apply({"session": {"idle_minutes": "my-secret-value"}})
+            apply({"session": {"owner_idle_minutes": "my-secret-value"}})
         assert "unused" in str(error.value) and "my-secret-value" not in str(error.value)
 
     def test_a_setting_that_is_not_offered_is_refused(self):
-        for session in ({"pending_seconds": 5}, {"idle_seconds": 5}, {"nonsense": 1}):
+        for session in ({"idle_minutes": 5}, {"idle_seconds": 5}, {"nonsense": 1}):
             with pytest.raises(SettingsError):
                 apply({"session": session})
 
@@ -299,7 +319,7 @@ class TestAccessPerFolder:
     def test_a_policy_that_turned_restricted_mode_off_by_hand_is_left_alone_otherwise(self):
         document = base_document()
         document["restricted_mode"] = False
-        assert apply({"session": {"idle_minutes": 5}}, document)["restricted_mode"] is False
+        assert apply({"session": {"owner_idle_minutes": 5}}, document)["restricted_mode"] is False
         assert apply({"clients": {"alice": READS}}, document)["restricted_mode"] is False
 
     def test_every_tool_the_page_can_grant_is_one_the_policy_accepts(self):
@@ -314,12 +334,14 @@ class TestDescribe:
         old = base_document()
         new = apply(
             {
-                "session": {"idle_minutes": 30},
+                "session": {"owner_idle_minutes": 30},
+                "nas_sessions": {"nas1": {"absolute_hours": 4}},
                 "clients": {"alice": on_nas1(folder("/docs", True), folder("/photos"))},
             }
         )
         lines = describe_changes(old, new)
-        assert "End a NAS session after being unused for 30 min (was 15 min)" in lines
+        assert "Sign out of this page after being unused for 30 min (was 10 min)" in lines
+        assert "nas1: end a session after 4 h (was 8 h)" in lines
         assert "alice on nas1: /docs is now read and write (was read only)" in lines
         assert "alice on nas1: /photos added, read only" in lines
         assert any("leaves restricted mode" in line for line in lines)
@@ -484,10 +506,12 @@ def commit(service, proposal):
 class TestServiceView:
     def test_it_shows_the_live_policy(self, service):
         view = service.view()
-        assert view["idle_minutes"] == pytest.approx(100 / 60)
-        assert view["absolute_hours"] == pytest.approx(1000 / 3600)
+        assert list(view["nas_sessions"]) == ["nas1", "nas2"]
+        for about in view["nas_sessions"].values():
+            assert about["absolute_hours"] == pytest.approx(1000 / 3600)
+            assert about["pending_minutes"] == pytest.approx(50 / 60)
+            assert about["logout_minutes"] is None
         assert view["owner_idle_minutes"] == 10 and view["owner_absolute_hours"] == 1
-        assert view["pending_minutes"] == pytest.approx(50 / 60)
         alice = next(c for c in view["clients"] if c["name"] == "alice")
         # Every device, also the one alice has nothing on: that is where it is given.
         nas1, nas2 = alice["nas"]
@@ -515,7 +539,7 @@ class TestPrepare:
 
     def test_a_result_the_policy_would_refuse_is_refused_here_with_the_policys_words(self, service):
         with pytest.raises(SettingsError, match="may not exceed"):
-            service.prepare({"session": {"idle_minutes": 600}})  # more than the 1000 s total
+            service.prepare({"session": {"owner_idle_minutes": 600}})  # more than the total
         with pytest.raises(SettingsError):
             service.prepare({"clients": {"alice": on_nas1(folder("/"))}})
 
@@ -560,7 +584,7 @@ class TestCommit:
     def test_nothing_that_identifies_a_client_changes(self, service, broker):
         digests = {n: c.token_sha256 for n, c in broker.runtime.policy.clients.items()}
         expiries = {n: c.expires_at for n, c in broker.runtime.policy.clients.items()}
-        commit(service, {"clients": {"alice": WRITES}, "session": {"idle_minutes": 1}})
+        commit(service, {"clients": {"alice": WRITES}, "session": {"owner_idle_minutes": 1}})
         after = broker.runtime.policy.clients
         assert {n: c.token_sha256 for n, c in after.items()} == digests
         assert {n: c.expires_at for n, c in after.items()} == expiries
@@ -602,8 +626,13 @@ class TestCommit:
 
     def test_a_shorter_session_limit_applies_to_sessions_already_open(self, service, broker):
         broker.sign_in("alice", "nas1")
-        broker.clock.advance(70)  # inside the old 100 s limit
-        commit(service, {"session": {"idle_minutes": 1, "absolute_hours": 0.25}})  # 60 s
+        broker.sign_in("bob", "nas2", session_id="SID-2")
+        for _ in range(7):
+            broker.clock.advance(50)  # in use, and inside the old limit of 1000 s
+            broker.sessions.get("alice", "nas1")
+            broker.sessions.get("bob", "nas2")
+        commit(service, {"nas_sessions": {"nas1": {"absolute_hours": 1 / 12}}})  # 300 s
+        assert broker.sessions.get("bob", "nas2", touch=False) is not None
         assert broker.sessions.get("alice", "nas1", touch=False) is None
         broker.runtime.reap_expired()
         assert broker.logged_out.wait(2)
@@ -613,7 +642,7 @@ class TestCommit:
         self, service, broker, minutes, kept
     ):
         waiting = broker.sessions.begin_pending("alice", "nas1")  # made under the old 50 s
-        commit(service, {"session": {"pending_minutes": minutes}})
+        commit(service, {"nas_sessions": {"nas1": {"pending_minutes": minutes}}})
         later = broker.sessions.begin_pending("bob", "nas1")
 
         broker.clock.advance(kept - 1)
@@ -624,10 +653,10 @@ class TestCommit:
         assert broker.sessions.counts(0)["waiting"] == 0
 
     def test_a_shorter_time_ends_a_request_that_has_waited_longer(self, service, broker):
-        commit(service, {"session": {"pending_minutes": 60}})
+        commit(service, {"nas_sessions": {"nas1": {"pending_minutes": 60}}})
         broker.sessions.begin_pending("alice", "nas1")
         broker.clock.advance(300)
-        commit(service, {"session": {"pending_minutes": 4}})
+        commit(service, {"nas_sessions": {"nas1": {"pending_minutes": 4}}})
         assert broker.sessions.pending("alice", "nas1") is None
 
     def test_a_change_can_be_confirmed_only_once(self, service):

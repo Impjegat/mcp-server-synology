@@ -12,8 +12,8 @@ import logging
 import pytest
 
 from broker.identity import IdentityLearner, read_logout_timer
+from broker.policy import PolicyError
 from nas_names import clean_minutes
-from private_auth.settings import apply_proposal
 from tests.broker_support import Broker
 from tests.network_support import ScriptedNas, dsm_error, dsm_ok
 from tests.test_private_app import sign_in
@@ -208,25 +208,55 @@ class TestKeepingIt:
 
 class TestSettings:
     @pytest.mark.asyncio
-    async def test_a_known_timer_is_shown_and_cannot_be_set(self, rig):  # noqa: F811
-        configs = rig.broker.nas_configs
-        configs["nas1"].update(logout_minutes=15, name="DS923+")
+    async def test_it_is_shown_per_nas_and_can_only_be_read(self, rig):  # noqa: F811
+        rig.broker.nas_configs["nas1"].update(logout_minutes=15, name="DS923+")
+        rig.broker.nas_configs["nas2"].update(name="DS220+")
         async with rig.client() as http:
             await sign_in(http)
-            some = (await http.get("/settings")).text
-            configs["nas2"].update(logout_minutes=30)
-            every = (await http.get("/settings")).text
-        assert 'type="number" value="15" disabled' in some
-        assert (
-            'data-tip="To change this value please go on the DS923+, open the Control Panel &gt; '
-            in some
-        )
-        assert "on other devices" in some and 'data-field="idle_minutes"' in some
-        assert 'value="30" disabled' in every and '"idle_minutes"' not in every
+            page = (await http.get("/settings")).text
+        first, second = page.split('<details class="client" data-nas="')[1:]
+        assert "<summary>DS923+</summary>" in first and "<summary>DS220+</summary>" in second
+        assert 'type="number" value="15" disabled>' in first
+        assert 'type="number" value="" disabled>' in second
+        change = "To change this value please go on the DS923+, open the Control Panel &gt; "
+        empty = "This fills in once a client has signed in to the DS220+."
+        assert f'data-tip="{change}' in first and "This fills in" not in first
+        assert f'data-tip="{empty}"' in second and "To change this value" not in second
 
-    def test_a_shorter_limit_in_all_is_not_refused_for_a_limit_that_is_not_shown(self):
-        document = {"clients": {}, "session": {"idle_seconds": 3600}}
-        new = apply_proposal(
-            document, {"session": {"absolute_hours": 0.5}}, restricted_allows=lambda _: True
-        )
-        assert new["session"] == {"idle_seconds": 1800, "absolute_seconds": 1800}
+
+class TestTimesPerNas:
+    @pytest.mark.parametrize(
+        "by_nas",
+        [
+            [],
+            {"nas9": {}},
+            {"nas1": 5},
+            {"nas1": {"idle_seconds": 60}},
+            {"nas1": {"absolute_seconds": 0}},
+            {"nas1": {"absolute_seconds": True}},
+            {"nas1": {"absolute_seconds": 7 * 86400 + 1}},
+            {"nas1": {"pending_seconds": 86401}},
+        ],
+    )
+    def test_mistakes_in_the_policy_are_refused(self, monkeypatch, by_nas):
+        with pytest.raises(PolicyError, match="by_nas"):
+            Broker(monkeypatch, CLIENTS, session={**LIMITS, "by_nas": by_nas})
+
+    def test_a_request_is_kept_as_long_as_its_nas_says(self, monkeypatch):
+        by_nas = {"nas2": {"pending_seconds": 60}}
+        broker = Broker(monkeypatch, CLIENTS, session={**LIMITS, "by_nas": by_nas})
+        for nas in ("nas1", "nas2"):
+            broker.sessions.begin_pending("alice", nas)
+        broker.clock.advance(60)
+        assert broker.sessions.pending("alice", "nas1") is not None
+        assert broker.sessions.pending("alice", "nas2") is None
+
+    def test_a_session_ends_after_as_long_as_its_nas_says(self, monkeypatch):
+        by_nas = {"nas2": {"absolute_seconds": 600}}
+        broker = Broker(monkeypatch, CLIENTS, session={**LIMITS, "by_nas": by_nas})
+        broker.sign_in("alice", "nas1")
+        broker.sign_in("alice", "nas2", session_id="SID-2")
+        assert broker.sessions.status("alice")["nas2"]["absolute_seconds_left"] == 600
+        assert broker.sessions.counts(600)["sessions_ending_soon"] == 1
+        broker.clock.advance(600)
+        assert list(broker.sessions.status("alice")) == ["nas1"]

@@ -122,8 +122,9 @@ class SessionManager:
 
     def _why_expired(self, record: SessionRecord, now: float) -> str:
         """Which deadline `record` has reached, in words, or "" when it has reached none."""
-        if now - record.created_at >= self._policy.absolute_seconds:
-            return f"it reached its limit of {_span(self._policy.absolute_seconds)}"
+        most = self._policy.absolute_on(record.nas)
+        if now - record.created_at >= most:
+            return f"it reached its limit of {_span(most)}"
         by_nas = self.nas_idle_seconds(record.nas)
         idle = by_nas or self._policy.idle_seconds
         if now - record.last_used >= idle and not self._in_use(record):
@@ -139,8 +140,8 @@ class SessionManager:
                 self._expired.append(replace(record, ended=why))
         # Judged by the limit in force now, like a session, so that a change of it in
         # Settings also holds for the requests already waiting.
-        kept = self._policy.pending_seconds
-        for key in [k for k, p in self._pending.items() if now - p.created_at >= kept]:
+        kept = self._policy.pending_on
+        for key in [k for k, p in self._pending.items() if now - p.created_at >= kept(p.nas)]:
             del self._pending[key]
             self._attempts.pop(key, None)
 
@@ -322,7 +323,7 @@ class SessionManager:
                         ),
                     ),
                     "absolute_seconds_left": max(
-                        0, int(self._policy.absolute_seconds - (now - record.created_at))
+                        0, int(self._policy.absolute_on(nas) - (now - record.created_at))
                     ),
                 }
             return view
@@ -338,7 +339,7 @@ class SessionManager:
             ending = sum(
                 1
                 for record in self._sessions.values()
-                if self._policy.absolute_seconds - (now - record.created_at) <= ending_within
+                if self._policy.absolute_on(record.nas) - (now - record.created_at) <= ending_within
             )
             return {
                 "waiting": len(self._pending),
