@@ -1,6 +1,6 @@
 use std::process::Command;
 
-/// The commit this app is built from: the version "Update Broker" brings the broker to.
+/// The commit this app is built from: the version a start brings the broker to.
 /// `BROKER_COMMIT` in the environment overrides it; with neither, the app has no update
 /// to offer and says so.
 fn broker_commit() -> String {

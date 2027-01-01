@@ -70,6 +70,7 @@
     const name = accountName(s.account);
     // The broker's pages can only open here once Windows trusts its certificate.
     const pages = running && !s.window_untrusted;
+    const old = s.outdated && !s.update_notice;
     return {
       panel: running ? (isSignedIn && pages ? 'shell' : 'signin') : starting ? 'progress' : 'start',
       pill: {
@@ -80,15 +81,18 @@
       passwordLabel: `Windows password for the ${name} account`,
       // The check against a changed settings file, one hover away instead of on screen.
       passwordHint: s.start_command && s.account ? `Starts ${s.start_command} as ${s.account}` : '',
-      startLabel: s.update_pending ? 'Update and Start Broker' : 'Start Broker',
       canStart: !starting && !running && !s.config_error,
       progressLabel: s.stage === 'updating' ? 'Updating the broker' : 'Starting the broker',
+      // Shown under the bar only when there really is something to install.
+      progressText: starting && s.stage === 'updating' ? 'Installing the new version, then starting' : '',
+      version: s.version ? `Version ${s.version}` : '',
       // The broker's page can be shown at all (and so asks for the passkey).
       pages,
       // Sign out stops the broker, which the app can only do to one it started.
       canSignOut: running && !s.external,
-      // These pages do not exist on a broker older than this app.
-      nav: { home: pages, settings: pages && !s.outdated, log: pages && !s.outdated },
+      // These pages do not exist on a much older broker. The version before this one,
+      // started because the update did not work, has them.
+      nav: { home: pages, settings: pages && !old, log: pages && !old },
     };
   }
 
@@ -124,7 +128,9 @@
         action: s.can_trust ? { label: 'Trust certificate', command: 'trust_certificate', hint: TRUST_HINT } : null,
       });
     }
-    if (running && s.outdated) {
+    if (running && s.update_notice) {
+      list.push({ id: 'update', kind: 'warn', text: s.update_notice });
+    } else if (running && s.outdated) {
       list.push({
         id: 'outdated',
         kind: 'warn',

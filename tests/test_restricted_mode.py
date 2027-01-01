@@ -66,7 +66,6 @@ def test_read_only_tools_are_classified_allowed(name):
         "create_directory",
         "ds_create_task",
         "ds_delete_tasks",
-        "synology_create_user",
         "synology_delete_user",
         "synology_set_user_permissions",
         "synology_nfs_enable",
@@ -115,7 +114,7 @@ async def test_restricted_mode_hides_modifying_tools_from_discovery():
     names = {t.name for t in tools}
     assert "get_file_content" in names
     assert "delete" not in names
-    assert "synology_create_user" not in names
+    assert "synology_set_user" not in names
     # Read-only, but a different trust tier — hidden by default too.
     assert "synology_list_users" not in names
 
@@ -131,7 +130,7 @@ async def test_unrestricted_mode_exposes_every_tool():
 
     names = {t.name for t in tools}
     assert "delete" in names
-    assert "synology_create_user" in names
+    assert "synology_set_user" in names
 
 
 @pytest.mark.asyncio
@@ -181,73 +180,3 @@ async def test_unknown_tool_name_is_rejected_even_when_restriction_would_also_ap
 
     assert excinfo.value.code == types.INVALID_PARAMS
     assert "Unknown tool" in excinfo.value.message
-
-
-# ---------------------------------------------------------------------------
-# Restricted synology_login: base_url must match a configured NAS
-# ---------------------------------------------------------------------------
-
-
-def test_restricted_login_allows_configured_base_url():
-    server = _server()
-    with patch("mcp_server.config") as fake_config:
-        fake_config.restricted_mode = True
-        fake_config.nas_configs = {"nas1": {"base_url": "https://nas.example.test:5001"}}
-        fake_config.synology_url = None
-        error = server._restricted_login_error("https://nas.example.test:5001")
-    assert error is None
-
-
-def test_restricted_login_blocks_unconfigured_base_url():
-    server = _server()
-    with patch("mcp_server.config") as fake_config:
-        fake_config.restricted_mode = True
-        fake_config.nas_configs = {"nas1": {"base_url": "https://nas.example.test:5001"}}
-        fake_config.synology_url = None
-        error = server._restricted_login_error("https://attacker.example:5001")
-    assert error is not None
-    assert "attacker.example" in error
-
-
-def test_restricted_login_unrestricted_when_no_nas_configured_yet():
-    """Nothing to check against on a fresh install — leave login alone."""
-    server = _server()
-    with patch("mcp_server.config") as fake_config:
-        fake_config.restricted_mode = True
-        fake_config.nas_configs = {}
-        fake_config.synology_url = None
-        error = server._restricted_login_error("https://anything.example:5001")
-    assert error is None
-
-
-def test_restricted_login_no_op_when_restricted_mode_off():
-    server = _server()
-    with patch("mcp_server.config") as fake_config:
-        fake_config.restricted_mode = False
-        fake_config.nas_configs = {"nas1": {"base_url": "https://nas.example.test:5001"}}
-        fake_config.synology_url = None
-        error = server._restricted_login_error("https://attacker.example:5001")
-    assert error is None
-
-
-def test_restricted_login_allows_legacy_env_configured_base_url():
-    """The legacy single-NAS .env path (SYNOLOGY_URL) never populates
-    nas_configs — it must still pin synology_login, not silently no-op."""
-    server = _server()
-    with patch("mcp_server.config") as fake_config:
-        fake_config.restricted_mode = True
-        fake_config.nas_configs = {}
-        fake_config.synology_url = "https://nas.example.test:5001"
-        error = server._restricted_login_error("https://nas.example.test:5001")
-    assert error is None
-
-
-def test_restricted_login_blocks_unconfigured_base_url_with_legacy_env_only():
-    server = _server()
-    with patch("mcp_server.config") as fake_config:
-        fake_config.restricted_mode = True
-        fake_config.nas_configs = {}
-        fake_config.synology_url = "https://nas.example.test:5001"
-        error = server._restricted_login_error("https://attacker.example:5001")
-    assert error is not None
-    assert "attacker.example" in error

@@ -21,9 +21,10 @@ const els = {
   step1: $('step1'), step2: $('step2'), line: $('line'),
   form: $('start-form'), password: $('password'), start: $('start'),
   progressPanel: $('progress-panel'), progress: $('progress'), bar: $('progress-bar'),
+  progressText: $('progress-text'),
   signinPanel: $('signin-panel'), cardSlot: $('card-slot'), gateBack: $('gate-back'),
   pageSlot: $('page-slot'),
-  nav: document.querySelectorAll('#nav a'), badge: $('badge'), signout: $('signout'),
+  nav: document.querySelectorAll('#nav a'), badge: $('badge'), signout: $('signout'), version: $('version'),
   notices: $('notices'),
 };
 
@@ -200,10 +201,11 @@ function render(next) {
   els.dot.setAttribute('aria-label', view.pill.text);
   els.password.setAttribute('aria-label', view.passwordLabel);
   els.password.title = view.passwordHint;
-  els.start.textContent = view.startLabel;
   els.start.disabled = !view.canStart;
   els.password.disabled = !view.canStart;
   els.progress.setAttribute('aria-label', view.progressLabel);
+  els.progressText.textContent = view.progressText;
+  els.version.textContent = view.version;
   els.gateBack.disabled = !view.canSignOut;
   els.signout.disabled = !view.canSignOut;
   els.nav.forEach((link) => {

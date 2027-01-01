@@ -74,6 +74,7 @@ from private_auth.settings import (
     access_text,
     client_folders,
 )
+from tool_catalog import DELETE, READ, WRITE
 
 MAX_FORM_BYTES = 8 * 1024
 MAX_JSON_BYTES = 64 * 1024
@@ -114,7 +115,9 @@ MAX_JSON_BYTES = 64 * 1024
 #      shows and no longer sets.
 #  14: Settings has a card for each NAS with its session times. The Logout timer in it can
 #      only be read, and is empty until a client has signed in there.
-PRIVATE_PAGE_LEVEL = 14
+#  15: Settings says for each client what it may read, change and delete in every category
+#      of tools, and tool by tool; the app updates the broker by itself at its start.
+PRIVATE_PAGE_LEVEL = 15
 
 # The app shows these pages inside its own window and says so in its user agent. They
 # then leave out the navigation (the app has its own) and sign in by themselves. This
@@ -285,9 +288,9 @@ form.narrow,.narrow{max-width:26rem}
 .titled label{margin:0}
 .info{flex:none;width:1.05rem;height:1.05rem;border:1px solid var(--muted);border-radius:50%;color:var(--muted);font:600 .7rem/1rem Georgia,serif;text-align:center;cursor:help}
 .info:hover,.info:focus-visible{border-color:var(--accent);color:var(--accent);outline:none}
-.info:hover::after,.info:focus-visible::after{content:attr(data-tip);position:absolute;left:0;bottom:calc(100% + .35rem);z-index:1;max-width:100%;padding:.4rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);font:400 .75rem/1.4 "Segoe UI",system-ui,sans-serif;text-align:left}
+.info[data-tip]:hover::after,.info[data-tip]:focus-visible::after{content:attr(data-tip);position:absolute;left:0;bottom:calc(100% + .35rem);z-index:1;max-width:100%;padding:.4rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);font:400 .75rem/1.4 "Segoe UI",system-ui,sans-serif;text-align:left}
 input:disabled{background:var(--panel);color:var(--muted)}
-.wide{max-width:45rem}
+.wide{max-width:51rem}
 .bar{display:flex;gap:.5rem;margin-top:1rem}
 .row{display:flex;flex-wrap:wrap;gap:0 .75rem}
 .row>div{flex:1 1 11rem}
@@ -319,6 +322,10 @@ table.clients th.c,table.clients td.c{text-align:center}
 .facts dd{margin:0}
 .note{overflow-wrap:anywhere;white-space:pre-line;margin:1rem 0 0;padding:.55rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:.9rem}
 .note.error,.error{border-color:var(--bad);color:var(--bad)}
+.note.good{display:flex;align-items:center;gap:.65rem;border-color:var(--line);color:var(--fg)}
+.note.good::before{content:"\\2713";flex:none;width:1.15rem;height:1.15rem;border-radius:50%;background:var(--ok);color:var(--bg);font:700 .8rem/1.15rem "Segoe UI",system-ui,sans-serif;text-align:center}
+.note.good button{display:grid;place-items:center;width:2rem;height:2rem;margin:-.35rem -.35rem -.35rem auto;padding:0;border:0;background:none;color:var(--muted)}
+.note.good button:hover{color:var(--fg)}
 body.bare .note{margin:.6rem 0 0}
 details.client{margin:.6rem 0 0;border:1px solid var(--line);border-radius:8px}
 details.client>summary{display:flex;align-items:center;gap:.5rem;padding:.55rem .9rem;font-weight:600;cursor:pointer;list-style:none;border-radius:8px}
@@ -327,7 +334,6 @@ details.client>summary::before{content:"";width:.45rem;height:.45rem;border-righ
 details.client[open]>summary::before{transform:rotate(45deg)}
 details.client>summary:hover{background:var(--panel)}
 details.client .body{padding:0 1rem 1rem}
-details.client>summary .count{margin-left:auto;font-weight:400;color:var(--muted)}
 .device .bar{flex-wrap:wrap}
 ul.keys{list-style:none;margin:.6rem 0 0;padding:0}
 ul.keys li{padding:.45rem 0;border-bottom:1px solid var(--line)}
@@ -343,18 +349,44 @@ ul.keys li{padding:.45rem 0;border-bottom:1px solid var(--line)}
 .card span{overflow-wrap:anywhere}
 button.icon{display:grid;place-items:center;flex:none;width:2.75rem;height:2.75rem;padding:0;border:0;background:none;color:var(--muted)}
 button.icon:hover:not(:disabled){color:var(--fg);background:var(--panel)}
-.list{margin-top:1.2rem}
-.list>.scroll{padding:2px}
-.folders{display:grid;gap:.5rem;min-width:27.5rem}
-.folder{display:flex;align-items:center;gap:.25rem}
-.folder.head{font-size:.8rem;font-weight:600;color:var(--muted)}
-.folder>:first-child{flex:1;min-width:0}
-.folder input[type=text]{height:2.75rem;padding:0 .75rem;font:.9rem ui-monospace,Consolas,monospace}
-.folder label,.folder.head .tick{display:grid;place-items:center;flex:none;width:3.5rem;margin:0;font-weight:600}
-.folder label{height:2.75rem;cursor:pointer}
-.folder.head .gap{flex:none;width:2.75rem}
+.permissions{--locked:#afb8c1;--locked-tick:#57606a}
+@media (prefers-color-scheme:dark){.permissions{--locked:#484f58;--locked-tick:#a5adb6}}
+.perm{display:grid;grid-template-columns:minmax(0,1fr) repeat(3,3.75rem) 4.75rem 5.25rem;align-items:center}
+.perm.titles{padding:.3rem 0 .5rem .9rem;font-size:.8rem;font-weight:600;color:var(--muted)}
+.perm.titles>:not(:first-child),.perm .none,.perm .count{text-align:center}
+.perm .none,.perm .count{color:var(--muted)}
+.perm .count{font-size:.9rem;white-space:nowrap}
+.category{position:relative;padding-left:.9rem;border-top:1px solid var(--line)}
+.category>.perm{min-height:2.75rem}
+.category .name{padding:.15rem 0;font-weight:600;line-height:1.3}
+.perm .tick{display:grid;place-items:center;height:2.75rem;margin:0;cursor:pointer}
+.perm .tick:has(:disabled){cursor:default}
+.options{display:grid;grid-template-columns:2rem 2rem;justify-content:center;place-items:center}
+.options button{display:grid;place-items:center;width:2rem;height:2.75rem;padding:0;border:0;background:none;color:var(--muted)}
+.options button:hover{color:var(--fg)}
+.options button .info{cursor:pointer}
+.options button:hover .info,.options button[aria-expanded=true] .info{border-color:var(--accent);color:var(--accent)}
+.options button[aria-expanded=true] svg{transform:rotate(180deg)}
+.permissions input[type=checkbox]{display:grid;place-items:center;flex:none;width:1.06rem;height:1.06rem;appearance:none;border:1px solid var(--muted);border-radius:3px;background:none;cursor:inherit}
+.permissions input[type=checkbox]:is(:checked,:indeterminate){border-color:var(--accent);background:var(--accent)}
+.permissions input[type=checkbox]:is(:checked,:indeterminate)::before{content:"";width:70%;height:70%;background:var(--bg);clip-path:polygon(0 52%,14% 38%,38% 62%,86% 8%,100% 22%,38% 90%)}
+.permissions input[type=checkbox]:indeterminate::before{clip-path:inset(40% 5%)}
+.permissions input[type=checkbox]:disabled{border-color:var(--locked)}
+.permissions input[type=checkbox]:disabled:checked{background:var(--locked)}
+.permissions input[type=checkbox]:disabled:checked::before{background:var(--locked-tick)}
+.tools{position:absolute;z-index:3;right:.5rem;top:2.5rem;display:flex;gap:1rem;width:min(600px,calc(100% - 1rem));padding:.6rem .8rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.tools>div{flex:1 1 0;min-width:0}
+.tools b{font-weight:600}
+.tools label{display:flex;align-items:center;gap:.5rem;min-height:1.6rem;margin:0;font-weight:400;cursor:pointer}
+.tools label:not(:has(:checked)){color:var(--muted)}
+.tools label:has(:disabled){cursor:default}
+.permissions .tools input[type=checkbox]{width:14px;height:14px}
+.list{padding-bottom:.9rem}
+.folders{display:grid;gap:.5rem}
+.folder input[type=text]{height:2.5rem;min-width:0;padding:0 .65rem;font:.9rem ui-monospace,Consolas,monospace}
 input[type=checkbox]{width:1rem;height:1rem;margin:0;accent-color:var(--accent)}
-.list>button{margin-top:.6rem}
+@media (max-width:40rem){.perm{grid-template-columns:minmax(0,1fr) repeat(3,2.9rem) 4rem 4.25rem}}
+.list>button{margin-top:.5rem}
 dialog{width:25rem;max-width:calc(100% - 2rem);margin:2.5rem auto auto;padding:0;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);box-shadow:0 16px 48px rgba(0,0,0,.6)}
 dialog::backdrop{background:rgba(1,4,9,.72)}
 dialog .top{display:flex;align-items:center;justify-content:space-between;padding:.5rem .5rem .5rem 1.25rem;border-bottom:1px solid var(--line)}
@@ -798,7 +830,16 @@ function sayIn(note, lines, bad){
   note.className = 'note' + (bad ? ' error' : ''); note.hidden = false;
   note.scrollIntoView({block:'nearest'});
 }
-async function changeWith(path, body, note, buttons, same){
+// Good news, with an x that closes it.
+function goodIn(note, line){
+  sayIn(note, line, false);
+  const close = document.createElement('button');
+  close.type = 'button'; close.setAttribute('aria-label', 'Close the note');
+  close.innerHTML = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 2l10 10M12 2L2 12"/></svg>';
+  close.addEventListener('click', () => {note.hidden = true;});
+  note.classList.add('good'); note.append(close);
+}
+async function changeWith(path, body, note, buttons){
   const say = (lines, bad) => sayIn(note, lines, bad);
   const off = buttons.filter(button => !button.disabled);
   off.forEach(button => {button.disabled = true;});
@@ -808,7 +849,10 @@ async function changeWith(path, body, note, buttons, same){
     clearTimeout(slow);
     if(begun.status===401 || (begun.status===403 && !begun.data.message)){say(SETTINGS_ENDED, true); return null;}
     if(!begun.data.ok){say(begun.data.message || 'The change was not accepted.', true); return null;}
-    if(!begun.data.changes.length){say(same || 'Nothing has changed.', false); return null;}
+    if(!begun.data.changes.length){
+      if(begun.data.note) goodIn(note, begun.data.note); else say('Nothing has changed.', false);
+      return null;
+    }
     say(['Confirm with your passkey to apply:'].concat(begun.data.changes.map(line=>'- ' + line)), false);
     let credential;
     try{ credential = await askPasskey(begun.data.options); }
@@ -839,7 +883,7 @@ async function changeWith(path, body, note, buttons, same){
 })();
 """
 
-# The Devices tab: a card per device with its name, its address and its clients' folders,
+# The Devices tab: a card per device with its name, its address and what its clients may do,
 # all saved with one button and one passkey check.
 _DEVICES_JS = """
 (function(){
@@ -850,32 +894,98 @@ _DEVICES_JS = """
   const noteOf = form => form.querySelector('.note');
   const pathOf = row => row.querySelector('input[data-kind=path]').value.trim();
   const rowsOf = part => Array.from(part.querySelectorAll('.folder[data-row]'));
-  function count(client){
-    const n = rowsOf(client).filter(pathOf).length;
-    client.querySelector('.count').textContent = n === 1 ? '1 folder' : n + ' folders';
+  const LEVELS = ['read', 'write', 'delete'];
+  const levelOf = (part, level) => part.querySelector('input[data-level=' + level + ']');
+  const toolsOf = (part, level) => Array.from(part.querySelectorAll(
+    'input[data-tool]' + (level ? '[data-of=' + level + ']' : '')));
+  const kindOf = (row, kind) => row.querySelector('input[data-kind=' + kind + ']');
+  function show(tick, list){
+    if(!tick) return;
+    const on = list.filter(Boolean).length;
+    tick.checked = on > 0 && on === list.length;
+    tick.indeterminate = on > 0 && on < list.length;
   }
-  box.addEventListener('input', event => {
-    const client = event.target.closest('details[data-client]');
-    if(client) count(client);
-  });
-  // Deleting takes write access: ticking Delete ticks Write, unticking Write unticks Delete.
+  // The ticks of a category and its number of tools. Those of files follow the folders.
+  function sync(part){
+    if(part.dataset.category === 'files'){
+      const rows = rowsOf(part), fresh = !part.closest('[data-has]');
+      LEVELS.forEach(level => {
+        const given = rows.map(row => level === 'read' || kindOf(row, level).checked);
+        toolsOf(part, level).forEach(tool => {
+          const may = level !== 'read' || fresh || 'listed' in tool.dataset;
+          tool.checked = may && given.some(Boolean);
+        });
+        show(levelOf(part, level), given);
+        if(level !== 'read') levelOf(part, level).disabled = !rows.length;
+      });
+    }else LEVELS.forEach(level => show(levelOf(part, level), toolsOf(part, level).map(tool => tool.checked)));
+    const all = toolsOf(part);
+    part.querySelector('.count').textContent = all.filter(tool => tool.checked).length + ' of ' + all.length;
+  }
+  // Deleting takes writing, and writing takes reading: ticking one turns on what it needs
+  // where there is none of it yet, and unticking one turns off what needs it.
+  function setLevel(part, level, on){
+    const at = LEVELS.indexOf(level);
+    const alone = part.dataset.category === 'connection';
+    LEVELS.filter((_, i) => i === at || (!alone && (on ? i < at : i > at))).forEach(each => {
+      const tools = toolsOf(part, each);
+      if(!on || each === level || !tools.some(tool => tool.checked)) tools.forEach(tool => {tool.checked = on;});
+    });
+  }
+  function setFolder(row, level, on){
+    kindOf(row, level).checked = on;
+    if(level === 'delete' && on) kindOf(row, 'write').checked = true;
+    if(level === 'write' && !on) kindOf(row, 'delete').checked = false;
+  }
   box.addEventListener('change', event => {
-    const tick = event.target, row = tick.closest('.folder');
-    if(!row) return;
-    if(tick.dataset.kind === 'delete' && tick.checked) row.querySelector('input[data-kind=write]').checked = true;
-    if(tick.dataset.kind === 'write' && !tick.checked) row.querySelector('input[data-kind=delete]').checked = false;
+    const tick = event.target, part = tick.closest('.category');
+    if(!part || tick.type !== 'checkbox') return;
+    const {level, kind} = tick.dataset;
+    if(kind) setFolder(tick.closest('.folder'), kind, tick.checked);
+    else if(level && part.dataset.category === 'files') rowsOf(part).forEach(row => setFolder(row, level, tick.checked));
+    else if(level) setLevel(part, level, tick.checked);
+    sync(part);
+  });
+  box.querySelectorAll('.category').forEach(sync);
+  // The tools of a category: open until a click elsewhere, Escape or the "i" again.
+  let opened = null;
+  function openTools(button){
+    if(opened){
+      opened.setAttribute('aria-expanded', 'false');
+      opened.closest('.category').querySelector('.tools').hidden = true;
+    }
+    opened = button;
+    if(!button) return;
+    button.setAttribute('aria-expanded', 'true');
+    const tools = button.closest('.category').querySelector('.tools');
+    tools.hidden = false; tools.scrollIntoView({block:'nearest'});
+  }
+  document.addEventListener('click', event => {
+    const button = event.target.closest('button[data-action=tools]');
+    if(button) openTools(button === opened ? null : button);
+    else if(opened && !event.target.closest('.tools')) openTools(null);
+  });
+  document.addEventListener('keydown', event => {
+    if(event.key !== 'Escape' || !opened) return;
+    const button = opened;
+    openTools(null); button.focus();
   });
   box.addEventListener('click', event => {
-    const button = event.target.closest('button[data-action]'), list = button && button.closest('.list');
-    if(!list) return;
+    const button = event.target.closest('.category button[data-action]');
+    if(!button) return;
+    const part = button.closest('.category'), list = part.querySelector('.list');
     if(button.dataset.action === 'add-folder'){
       const rows = list.querySelector('.folders');
       rows.append(list.querySelector('template').content.cloneNode(true));
-      rows.lastElementChild.querySelector('input[data-kind=path]').focus();
+      kindOf(rows.lastElementChild, 'path').focus();
+      sync(part);
     }else if(button.dataset.action === 'remove-folder'){
       button.closest('.folder').remove();
       list.querySelector('[data-action=add-folder]').focus();
-      count(list.closest('details[data-client]'));
+      sync(part);
+    }else if(button.dataset.action === 'folders'){
+      list.hidden = !list.hidden;
+      button.setAttribute('aria-expanded', String(!list.hidden));
     }
   });
   function typed(form){
@@ -892,28 +1002,55 @@ _DEVICES_JS = """
     });
     return clients;
   }
+  // All that is ticked, without the tools of files: the folders say those.
+  function toolsIn(form){
+    const clients = {};
+    form.querySelectorAll('details[data-client]').forEach(client => {
+      clients[client.dataset.client] = toolsOf(client)
+        .filter(tool => tool.checked && !tool.disabled).map(tool => tool.dataset.tool);
+    });
+    return clients;
+  }
+  // Signing out is one setting for all of a client's devices, so the other cards follow.
+  function copySignOut(form){
+    const name = 'input[data-tool=synology_logout]';
+    form.querySelectorAll('details[data-client]').forEach(client => {
+      const on = client.querySelector(name).checked;
+      box.querySelectorAll('details[data-client] [data-has]').forEach(part => {
+        if(part.closest('details').dataset.client !== client.dataset.client) return;
+        part.querySelector(name).checked = on; sync(part.querySelector('[data-category=connection]'));
+      });
+    });
+  }
   async function save(form){
-    const nas = form.dataset.nas, clients = foldersIn(form);
+    const nas = form.dataset.nas, clients = foldersIn(form), tools = toolsIn(form);
     const place = form.querySelector('input[data-kind=host]');
     let done;
     if(place && !place.disabled){
-      const change = Object.assign({action:'edit', nas, clients}, typed(form));
+      const change = Object.assign({action:'edit', nas, clients, tools}, typed(form));
       done = await changeWith('/api/devices', {csrf, change}, noteOf(form), buttons());
     }else{
-      // Where the devices themselves cannot be changed, the folders still can.
-      const each = Object.entries(clients).map(([name, list]) => [name, {folders:{[nas]:list}}]);
+      // Where the devices themselves cannot be changed, what the clients may do still can.
+      const each = Object.keys(clients).map(name =>
+        [name, {folders:{[nas]:clients[name]}, tools:{[nas]:tools[name]}}]);
       const proposal = {clients: Object.fromEntries(each)};
       done = await changeWith('/api/settings', {csrf, proposal}, noteOf(form), buttons());
     }
     if(!done) return;
+    // A client that got its first access to this device has more than what was ticked.
+    const first = Array.from(form.querySelectorAll('.permissions:not([data-has])'));
+    if(first.some(part => rowsOf(part).some(pathOf) || toolsOf(part).some(tool => tool.checked))){
+      location.reload(); return;
+    }
     if(done.names) box.querySelectorAll('[data-name-of]').forEach(text => {
       text.textContent = done.names[text.dataset.nameOf] || text.textContent;
     });
     rowsOf(form).filter(row => !pathOf(row)).forEach(row => row.remove());
+    form.querySelectorAll('.category').forEach(sync);
+    copySignOut(form);
   }
   async function act(form, change){
-    const same = change.action === 'certificate' ? 'The certificate is trusted. Nothing to change.' : '';
-    if(await changeWith('/api/devices', {csrf, change}, noteOf(form), buttons(), same)) location.reload();
+    if(await changeWith('/api/devices', {csrf, change}, noteOf(form), buttons())) location.reload();
   }
   box.querySelectorAll('form.device').forEach(form => {
     const nas = form.dataset.nas;
@@ -1170,35 +1307,92 @@ def _folder_cards(folders: Mapping[str, Tuple[bool, bool]]) -> str:
     return f'<div class="cards">{"".join(cards)}</div>'
 
 
-def _folder_row(path: str = "", write: bool = False, delete: bool = False) -> str:
-    place, about = html.escape(path), html.escape(path or "new folder")
+_ARROW_ICON = (
+    '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" '
+    'stroke="currentColor" stroke-width="1.8"><path d="M2 4l4 4 4-4"/></svg>'
+)
+_LEVEL_NAMES = {READ: "Read", WRITE: "Write", DELETE: "Delete"}
 
-    def tick(kind: str, on: bool) -> str:
-        return (
-            f'<label title="{kind.capitalize()}"><input type="checkbox" data-kind="{kind}" '
-            f'aria-label="{kind.capitalize()} access to {about}"{" checked" if on else ""}></label>'
-        )
 
+def _tick(label: str, attributes: str, on: bool) -> str:
+    """One tick box of the permissions table."""
+    label = html.escape(label)
     return (
-        '<div class="folder" data-row><input type="text" data-kind="path" spellcheck="false" '
-        f'autocomplete="off" aria-label="Folder location" placeholder="/share/folder" '
-        f'value="{place}" title="{place}">{tick("write", write)}{tick("delete", delete)}'
-        '<button type="button" class="icon" data-action="remove-folder" aria-label="Remove folder" '
-        f'title="Remove folder">{_CROSS_ICON}</button></div>'
+        f'<label class="tick"><input type="checkbox" {attributes} aria-label="{label}"'
+        f"{' checked' if on else ''}></label>"
     )
 
 
-def _folder_list(nas: Mapping[str, Any]) -> str:
-    """One client's folders on one device, each with its whole location and what may be
-    done there. A new one only allows reading until something is ticked."""
-    rows = "".join(_folder_row(f["path"], f["write"], f["delete"]) for f in nas["folders"])
+def _folder_row(path: str = "", write: bool = False, delete: bool = False) -> str:
+    """A folder of File System Operations. Reading is what listing it gives, so its tick
+    is fixed; a new one allows nothing else until something is ticked."""
+    place, about = html.escape(path), path or "new folder"
     return (
-        f'<div class="list" data-nas="{html.escape(nas["alias"])}"><div class="scroll">'
-        '<div class="folders"><div class="folder head" aria-hidden="true">'
-        '<span>Folder</span><span class="tick">Write</span>'
-        f'<span class="tick">Delete</span><span class="gap"></span></div>{rows}</div></div>'
-        '<button type="button" data-action="add-folder">Add folder</button>'
-        f"<template>{_folder_row()}</template></div>"
+        '<div class="perm folder" data-row><input type="text" data-kind="path" spellcheck="false" '
+        f'autocomplete="off" aria-label="Folder location" placeholder="/share/folder" '
+        f'value="{place}" title="{place}">'
+        + _tick(f"Read access to {about}, always on", "disabled", True)
+        + _tick(f"Write access to {about}", 'data-kind="write"', write)
+        + _tick(f"Delete access to {about}", 'data-kind="delete"', delete)
+        + '<span></span><div class="options"><span></span><button type="button" '
+        'data-action="remove-folder" aria-label="Remove folder" title="Remove folder">'
+        f"{_CROSS_ICON}</button></div></div>"
+    )
+
+
+def _permissions(nas: Mapping[str, Any], categories: Sequence[Mapping[str, Any]]) -> str:
+    """What one client may do on one device: a row per category with a tick for reading,
+    writing and deleting, its tools one by one behind the "i", and under File System
+    Operations the folders. `_DEVICES_JS` keeps the ticks and the counts in step."""
+    allowed, rows = set(nas["tools"]), ""
+    for category in categories:
+        name, files = category["name"], category["key"] == "files"
+        ticks = columns = ""
+        for level, title in _LEVEL_NAMES.items():
+            tools = category["levels"][level]
+            fixed = " disabled" if files and level == READ else ""
+            ticks += (
+                _tick(f"{title}, {name}", f'data-level="{level}"{fixed}', False)
+                if tools
+                else '<span class="none" aria-hidden="true">\u2013</span>'
+            )
+            # Those of files follow the folders, so they are only shown there.
+            columns += "<div>" + (f"<b>{title}</b>" if tools else "")
+            for tool in tools:
+                on = tool["tool"] in allowed
+                columns += (
+                    f'<label><input type="checkbox" data-tool="{tool["tool"]}" data-of="{level}"'
+                    f"{' checked' if on else ''}{' data-listed' if on else ''}"
+                    f"{' disabled' if files else ''}>{html.escape(tool['title'])}</label>"
+                )
+            columns += "</div>"
+        shown, folders = html.escape(name), ""
+        arrow = "<span></span>"
+        if files:
+            arrow = (
+                '<button type="button" data-action="folders" aria-label="Folders" title="Folders" '
+                f'aria-expanded="true">{_ARROW_ICON}</button>'
+            )
+            folders = (
+                '<div class="list"><div class="folders">'
+                + "".join(_folder_row(f["path"], f["write"], f["delete"]) for f in nas["folders"])
+                + '</div><button type="button" data-action="add-folder">Add folder</button>'
+                f"<template>{_folder_row()}</template></div>"
+            )
+        rows += (
+            f'<div class="category" data-category="{category["key"]}"><div class="perm">'
+            f'<span class="name">{shown}</span>{ticks}<span class="count"></span>'
+            '<div class="options"><button type="button" data-action="tools" '
+            f'aria-label="Tools in {shown}" aria-expanded="false"><span class="info">i</span>'
+            f"</button>{arrow}</div></div>"
+            f'<div class="tools" role="group" aria-label="Tools in {shown}" hidden>{columns}</div>'
+            f"{folders}</div>"
+        )
+    return (
+        f'<div class="permissions"{" data-has" if nas["has"] else ""}>'
+        '<div class="perm titles" aria-hidden="true"><span>Category</span><span>Read</span>'
+        "<span>Write</span><span>Delete</span><span>Tools</span><span>Options</span></div>"
+        f"{rows}</div>"
     )
 
 
@@ -1924,10 +2118,13 @@ class PrivateLoginApp:
             )
         view = self.settings.view()
 
-        def number(label: str, field: str, step: str, value: float, nas: str = "") -> str:
+        def number(
+            label: str, field: str, step: str, value: float, nas: str = "", tip: str = ""
+        ) -> str:
             id_ = html.escape(f"{field}-{nas}" if nas else field)
+            title = f'<label for="{id_}">{html.escape(label)}</label>'
             return (
-                f'<label for="{id_}">{html.escape(label)}</label>'
+                f"{_titled(id_, label, tip) if tip else title}"
                 f'<input id="{id_}" type="number" min="0" step="{step}" '
                 f'data-field="{field}" value="{_number_text(value)}">'
             )
@@ -1952,11 +2149,13 @@ class PrivateLoginApp:
                 f'value="{"" if minutes is None else minutes}" disabled>'
                 + number("End after (hours)", "absolute_hours", "0.5", about["absolute_hours"], nas)
                 + number(
-                    "Keep a request to sign in for (minutes)",
+                    "Keep sign-in request banner for (minutes)",
                     "pending_minutes",
                     "1",
                     about["pending_minutes"],
                     nas,
+                    "The banner shows as soon as a client needs you. If you do not sign in within "
+                    "this time it goes away, and it comes back when the client tries again.",
                 )
                 + "</div></details>"
             )
@@ -1992,7 +2191,7 @@ class PrivateLoginApp:
         )
         tabs, panels = [], []
         for name, title, content in (
-            ("devices", "Devices", self._devices_section(session, view["clients"])),
+            ("devices", "Devices", self._devices_section(session, view)),
             ("security", "Security", security),
         ):
             shown = not tabs
@@ -2013,12 +2212,14 @@ class PrivateLoginApp:
             nav=True,
         )
 
-    def _devices_section(self, session: OwnerSession, clients: Sequence[Dict[str, Any]]) -> str:
-        """A card for each NAS in use, with what can be changed about it and the folders
-        each client may reach there, and the form that adds one."""
+    def _devices_section(self, session: OwnerSession, settings: Mapping[str, Any]) -> str:
+        """A card for each NAS in use, with what can be changed about it and what each
+        client may do there, and the form that adds one. `settings` is what
+        `SettingsService.view` gives."""
+        clients, categories = settings["clients"], settings["categories"]
         if self.devices is not None:
             view = self.devices.view()
-        else:  # only the folders can be changed then
+        else:  # only the clients' part can be changed then
             names = self.runtime.nas_labels().items()
             view = {"devices": [{"nas": n, "label": t} for n, t in names], "writable": False}
         off = "" if view["writable"] else " disabled"
@@ -2050,14 +2251,12 @@ class PrivateLoginApp:
                 '<div class="note" role="status" hidden></div></form></details>'
             )
 
-        def folders(client: Dict[str, Any], nas: str) -> str:
+        def access(client: Dict[str, Any], nas: str) -> str:
             name = html.escape(client["name"])
             there = next(entry for entry in client["nas"] if entry["alias"] == nas)
-            number = len(there["folders"])
             return (
-                f'<details class="client" data-client="{name}"><summary>{name}<span class="count">'
-                f"{number} folder{'' if number == 1 else 's'}</span></summary>"
-                f'<div class="body">{_folder_list(there)}</div></details>'
+                f'<details class="client" data-client="{name}"><summary>{name}</summary>'
+                f"{_permissions(there, categories)}</details>"
             )
 
         cards = []
@@ -2066,7 +2265,7 @@ class PrivateLoginApp:
             called = f'<span data-name-of="{nas}">{html.escape(device["label"])}</span>'
             inside = fields(nas, device) if self.devices is not None else ""
             inside += f"<h2>Clients on {called}</h2>"
-            inside += "".join(folders(client, device["nas"]) for client in clients)
+            inside += "".join(access(client, device["nas"]) for client in clients)
             buttons = '<button type="submit" class="primary">Save</button>'
             if self.devices is not None:
                 buttons += f'<button type="button" data-action="certificate"{off}>Check certificate</button>'
@@ -2083,7 +2282,7 @@ class PrivateLoginApp:
             if not view["writable"] and self.settings is not None and self.settings.writable():
                 note = _notice(
                     "settings.json is read-only here, so a device's name and address cannot be "
-                    "changed. Its clients' folders can."
+                    "changed. What its clients may do can."
                 )
         return (
             f'<div id="devices" class="wide" data-csrf="{html.escape(session.csrf_token)}">'
@@ -2168,7 +2367,7 @@ class PrivateLoginApp:
         except SettingsError as error:
             return JSONResponse({"ok": False, "message": str(error)}, 400)
         if not prepared.digest:
-            return JSONResponse({"ok": True, "changes": []})
+            return JSONResponse({"ok": True, "changes": [], "note": prepared.note})
         begun = self.owner.begin_confirmation(prepared.digest)
         if begun is None:
             return JSONResponse({"ok": False, "message": "No passkey is enrolled."}, 409)

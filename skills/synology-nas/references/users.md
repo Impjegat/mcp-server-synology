@@ -6,8 +6,7 @@
 |------|---------|
 | `synology_list_users` | List all DSM users |
 | `synology_get_user` | Get one user's details |
-| `synology_create_user` | Create a new user |
-| `synology_set_user` | Update an existing user |
+| `synology_set_user` | Rename a user, change the description or email, enable or disable the account |
 | `synology_delete_user` | Delete a user |
 | `synology_list_groups` | List all groups |
 | `synology_list_group_members` | Members of a specific group |
@@ -38,14 +37,9 @@ DSM's user model is additive (group membership grants permissions, plus per-user
 
 ### Creating a new user
 
-`synology_create_user` requires at minimum a `name` and `password` (the new account's own password, not the NAS sign-in). With manual authentication the adapter refuses any call that carries a field named like a credential, so this tool cannot be used through it; tell the user to create the account in DSM. It is also off by default. Optional fields:
+No tool creates an account or changes a password, because the password would have to pass through this conversation. Ask the user to create the account in DSM (Control Panel, User & Group), and never ask for the password. Once it exists, the rest can be done here.
 
-- `email` — for password recovery and notifications.
-- `description` — surface this when listing users.
-- `cannot_chg_passwd` — boolean (default false): stop the user changing their own password.
-- `passwd_never_expire` — boolean (default true).
-
-There is no group option at creation: add the user to groups afterwards with `synology_add_user_to_group(username=..., groups=[...])`. Common groups: `users`, `administrators`, `http`. Putting someone in `administrators` is a meaningful trust decision — confirm before doing it. To disable an account later, use `synology_set_user(name=..., expired="now")` (`"normal"` re-enables it).
+Add the user to groups with `synology_add_user_to_group(username=..., groups=[...])`. Common groups: `users`, `administrators`, `http`. Putting someone in `administrators` is a meaningful trust decision: confirm before doing it. To disable an account later, use `synology_set_user(name=..., expired="now")` (`"normal"` re-enables it).
 
 ### Setting share permissions
 
@@ -68,21 +62,15 @@ There is no group option at creation: add the user to groups afterwards with `sy
 ## Gotchas
 
 - **Built-in users**: `admin`, `guest`, and any DSM-built-in accounts behave specially. Don't try to delete `admin` (DSM may refuse). Don't change `guest`'s group memberships unless the user knows what they're doing.
-- **Password requirements**: DSM enforces minimum length and complexity. If `synology_create_user` fails with a password error, surface DSM's specific requirements rather than retrying with a slightly different password.
 - **Group changes don't always take effect immediately for active sessions** — a user logged in when added to a group may need to log out and back in to see new permissions on shares.
 - **Deleting a user doesn't revoke active sessions automatically.** If you're removing access urgently, also tell the user to invalidate sessions in DSM Control Panel → Security → Account → Online Users.
 - **Quota** is a separate feature managed via shared-folder quota or volume quota — not directly exposed in user-management tools here.
 
 ## Examples
 
-### "Create a user 'photographer' with read-only access to Photos"
+### "Give the new user 'photographer' read-only access to Photos"
 
 ```
-synology_create_user(
-  name="photographer",
-  password="<strong-pass>",
-  description="Read-only photo access",
-)
 synology_add_user_to_group(username="photographer", groups=["users"])
 synology_set_user_permissions(
   name="photographer",

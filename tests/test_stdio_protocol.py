@@ -216,7 +216,7 @@ def test_discovery_lists_only_the_restricted_tool_set_with_the_wire_field_names(
 
     assert {"list_directory", "get_file_content", "synology_system_info"} <= set(tools)
     # Restricted mode (the shipped default) hides everything that modifies.
-    assert not {"delete", "move_file", "synology_create_user", "ds_create_task"} & set(tools)
+    assert not {"delete", "move_file", "synology_set_user", "ds_create_task"} & set(tools)
 
     listing = tools["list_directory"]
     assert listing["inputSchema"]["required"] == ["path"]
@@ -224,10 +224,10 @@ def test_discovery_lists_only_the_restricted_tool_set_with_the_wire_field_names(
     assert listing["annotations"]["destructiveHint"] is False
 
 
-def test_the_login_tools_are_listed_when_auto_login_is_off(server):
+def test_signing_out_is_listed_when_auto_login_is_off_and_signing_in_never_is(server):
     names = {tool["name"] for tool in server.request("tools/list")["result"]["tools"]}
 
-    assert {"synology_login", "synology_logout"} <= names
+    assert "synology_logout" in names and "synology_login" not in names
 
 
 # ---------------------------------------------------------------------------
@@ -277,49 +277,29 @@ def test_a_tool_that_fails_is_reported_as_an_error_result(server):
     reason="needs DEBUG logging, which a container command set by the caller does not get",
 )
 def test_a_submitted_credential_reaches_neither_the_client_nor_the_debug_log(tmp_path):
-    """Credentials typed into a login call that fails validation, or fails
-    before any NAS is contacted, are in no inventory of known secrets. Nothing
-    in a result or in the DEBUG log — the server's own lines or the SDK's —
-    may carry them."""
-    wrong_type = {"password": "PW-WRONG-TYPE-31c1", "device_id": "DID-WRONG-TYPE-8a2e"}
-    otp = "OTP-WRONG-TYPE-5e77"
-    valid = "PW-WELL-TYPED-9b40"
-    base = {"base_url": "https://nas.example.test:5001", "username": "admin", "password": "x" * 9}
+    """No tool takes a credential, but an application may still send one along. Nothing
+    in a result or in the DEBUG log, the server's own lines or the SDK's, may carry it."""
+    secrets = {
+        "password": "PW-SUBMITTED-31c1",
+        "device_id": "DID-SUBMITTED-8a2e",
+        "otp_code": "OTP-SUBMITTED-5e77",
+    }
+    base = {"base_url": "https://nas.example.test:5001"}
 
     with _running_server(tmp_path, log_level="DEBUG") as client:
         client.initialize("2025-06-18")
         responses = [
-            client.call_tool("synology_login", {**base, field: [value]})
-            for field, value in wrong_type.items()
+            client.call_tool("synology_logout", {**base, **secrets}),
+            client.call_tool("synology_logout", {"base_url": [1], **secrets}),
         ]
-        responses.append(client.call_tool("synology_login", {**base, "otp_code": [otp]}))
-        # Well-typed, rejected later: http:// is refused before any request.
-        responses.append(
-            client.call_tool(
-                "synology_login",
-                {**base, "base_url": "http://nas.example.test:5000", "password": valid},
-            )
-        )
         log = client.stderr_path.read_text(encoding="utf-8")
 
-    for response in responses:
-        assert _is_error(response) is True
     returned = " ".join(_result_text(response) for response in responses)
-    for secret in [*wrong_type.values(), otp, valid]:
+    for secret in secrets.values():
         assert secret not in returned
         assert secret not in log
-    assert "password must be of type 'string'" in returned
+    assert "base_url must be of type 'string'" in returned
     assert "Executing tool" in log or "Invalid arguments" in log  # DEBUG really was on
-
-
-def test_a_failed_login_step_is_reported_as_an_error_result(server):
-    response = server.call_tool(
-        "synology_login",
-        {"base_url": "http://nas.example.test:5000", "username": "u", "password": "p"},
-    )
-
-    assert _is_error(response) is True
-    assert "Invalid base_url format" in _result_text(response)
 
 
 # ---------------------------------------------------------------------------

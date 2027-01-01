@@ -75,43 +75,10 @@ class SynologyUserManager:
             },
         )
 
-    def create_user(
-        self,
-        name: str,
-        password: str,
-        description: str = "",
-        email: str = "",
-        cannot_chg_passwd: bool = False,
-        passwd_never_expire: bool = True,
-    ) -> Dict[str, Any]:
-        """Create a new local user.
-
-        Args:
-            name: Username (required).
-            password: Password (required).
-            description: User description.
-            email: User email address.
-            cannot_chg_passwd: Prevent user from changing their password.
-            passwd_never_expire: Password never expires.
-        """
-        params = {
-            "name": name,
-            "password": password,
-            "description": description,
-            "email": email,
-            "expired": "normal",
-            "cannot_chg_passwd": str(cannot_chg_passwd).lower(),
-            "passwd_never_expire": str(passwd_never_expire).lower(),
-            "notify_by_email": "false",
-            "send_password": "false",
-        }
-        return self._api_call("SYNO.Core.User", "create", extra_params=params, use_post=True)
-
     def set_user(
         self,
         name: str,
         new_name: Optional[str] = None,
-        password: Optional[str] = None,
         description: Optional[str] = None,
         email: Optional[str] = None,
         expired: Optional[str] = None,
@@ -121,7 +88,6 @@ class SynologyUserManager:
         Args:
             name: Target username.
             new_name: Rename the user (optional).
-            password: New password (optional).
             description: New description (optional).
             email: New email (optional).
             expired: Account status — "normal" (active), "now" (disabled).
@@ -129,8 +95,6 @@ class SynologyUserManager:
         params: Dict[str, str] = {"name": name}
         if new_name is not None:
             params["new_name"] = new_name
-        if password is not None:
-            params["password"] = password
         if description is not None:
             params["description"] = description
         if email is not None:

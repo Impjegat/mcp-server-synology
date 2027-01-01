@@ -1,7 +1,7 @@
 # src/private_auth/devices.py - The NAS units the owner manages from the private page.
 #
 # The list of them: add one, change where it is or what it is called, approve its
-# certificate, remove it. Changing one takes its clients' folders there along, so that a
+# certificate, remove it. Changing one takes what its clients may do there along, so that a
 # device's card has one Save. One action at a time, each worked out and checked first
 # (`prepare`) and applied only after a fresh passkey check bound to exactly that action
 # (`commit`), as with the other settings. Every NAS in the list is in use. The account to
@@ -23,12 +23,13 @@ import ssl
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
+from cryptography.x509.oid import NameOID
 
 from broker.policy import PolicyError
 from broker.policy_store import PolicyStore
@@ -57,11 +58,13 @@ NOT_A_NAS = "not_a_nas"
 @dataclass(frozen=True)
 class Probe:
     """What was found at an address. The SHA-256 fingerprint and `about` are only there
-    for a certificate that is not trusted."""
+    for a certificate that is not trusted; `self_signed` only for one that is trusted
+    because the owner approved it."""
 
     status: str
     fingerprint: str = ""
     about: str = ""
+    self_signed: bool = False
 
 
 def _get(host: str, port: int, verify: Any) -> str:
@@ -114,16 +117,35 @@ def _about(certificate: x509.Certificate) -> str:
     return " ".join(said)
 
 
+def _self_signed(certificate: x509.Certificate) -> bool:
+    """Whether the NAS made the certificate for itself. The one DSM comes with names
+    Synology as its issuer, but no authority that anything trusts stands behind it."""
+    if certificate.issuer == certificate.subject:
+        return True
+    makers = certificate.issuer.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
+    return any(str(maker.value).startswith("Synology") for maker in makers)
+
+
+def _shown(host: str, port: int) -> Optional[x509.Certificate]:
+    """The certificate that is shown at the address, not checked in any way."""
+    try:
+        pem = ssl.get_server_certificate((host, port), timeout=_PROBE_SECONDS)
+        return x509.load_pem_x509_certificate(pem.encode("ascii"))
+    except (OSError, ValueError):
+        return None
+
+
 def probe(host: str, port: int, verify: Any) -> Probe:
     """Try the address as it would be used. A certificate that `verify` does not trust is
     fetched and tried as this NAS's own, by its fingerprint."""
     status = _get(host, port, verify)
+    if status == TRUSTED and nas_tls.is_pin(verify):
+        certificate = _shown(host, port)
+        return Probe(status, self_signed=certificate is not None and _self_signed(certificate))
     if status != UNTRUSTED:
         return Probe(status)
-    try:
-        pem = ssl.get_server_certificate((host, port), timeout=_PROBE_SECONDS)
-        certificate = x509.load_pem_x509_certificate(pem.encode("ascii"))
-    except (OSError, ValueError):
+    certificate = _shown(host, port)
+    if certificate is None:
         return Probe(UNREACHABLE)
     digest = certificate.fingerprint(hashes.SHA256()).hex(":").upper()
     status = _get(host, port, pin_for(digest))
@@ -142,6 +164,7 @@ class _Pending:
     policy: Optional[Tuple[Dict[str, Any], Dict[str, Any]]]  # (new, what it was based on)
     changes: List[str]
     expires: float
+    note: str = ""  # when nothing changes, what to say of it
 
 
 def _text(value: Any, what: str, longest: int) -> str:
@@ -250,7 +273,7 @@ class DeviceService:
             )
         held = step(request)
         if not held.changes:
-            return Prepared("", [])
+            return Prepared("", [], held.note)
         digest = digest_of(
             {
                 "device": [held.action, held.nas, held.fields, held.fingerprint],
@@ -307,6 +330,7 @@ class DeviceService:
             parts.get("policy"),
             changes,
             self._clock() + self.PENDING_SECONDS,
+            parts.get("note", ""),
         )
 
     def _known(self, request: Dict[str, Any]) -> str:
@@ -395,7 +419,9 @@ class DeviceService:
     def _try_address(self, host: str, port: int, verify: Any) -> Tuple[str, List[str]]:
         """The fingerprint of the certificate to approve for an address ("" if none is
         needed) and what to tell the owner about it. Refuses an address that cannot be used."""
-        found = self._probe(host, port, verify)
+        return self._judge(host, port, self._probe(host, port, verify))
+
+    def _judge(self, host: str, port: int, found: Probe) -> Tuple[str, List[str]]:
         if found.status == UNREACHABLE:
             raise SettingsError(
                 f"Nothing answered at {host}, port {port}. Check both, and that the NAS is on."
@@ -438,8 +464,8 @@ class DeviceService:
         now = self._config.nas_configs[nas]
         label = self._runtime.nas_label(nas)
         fields = self._fields(request, nas)
-        # The clients' folders first: they are checked without asking the network.
-        policy, folder_changes = self._folders(request, nas)
+        # What the clients may do first: it is checked without asking the network.
+        policy, client_changes = self._clients(request, nas)
         changes: List[str] = []
         fingerprint = ""
         moved = (fields["host"], fields["port"]) != _address(now)
@@ -449,7 +475,8 @@ class DeviceService:
             )
             changes += [f"{label}: address {fields['host']}, port {fields['port']}", *about]
             # Another address may be another NAS: it is asked again at the next sign-in.
-            fields.update(ca_file=None, certificate_sha256=None, model=None, hostname=None)
+            fields.update(ca_file=None, certificate_sha256=None, certificate_approved=None)
+            fields.update(model=None, hostname=None)
             fields.update(logout_minutes=None)
             changes.append(f"Sessions on {label} end")
         if fields["name"] != (_called(now) or UNNAMED):
@@ -459,24 +486,29 @@ class DeviceService:
         return self._hold(
             "edit",
             nas,
-            changes + folder_changes,
+            changes + client_changes,
             fields=fields,
             fingerprint=fingerprint,
             policy=policy,
         )
 
-    def _folders(
+    def _clients(
         self, request: Dict[str, Any], nas: str
     ) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], List[str]]:
-        """The policy with the clients' folders on this device as given, and what differs.
-        `clients` is `{name: [{"path": str, "write": bool, "delete": bool}]}`."""
-        clients = request.get("clients")
-        if clients is None:
+        """The policy with the clients' folders and tools on this device as given, and what
+        differs. `clients` is `{name: [{"path": str, "write": bool, "delete": bool}]}` and
+        `tools` is `{name: [tool]}`."""
+        proposal: Dict[str, Dict[str, Any]] = {}
+        for part, given in (("folders", request.get("clients")), ("tools", request.get("tools"))):
+            if given is None:
+                continue
+            if not isinstance(given, dict) or self._settings is None:
+                raise SettingsError("clients: an unexpected setting was given")
+            for name, wanted in given.items():
+                proposal.setdefault(name, {})[part] = {nas: wanted}
+        if not proposal or self._settings is None:
             return None, []
-        if not isinstance(clients, dict) or self._settings is None:
-            raise SettingsError("clients: an unexpected setting was given")
-        proposal = {"clients": {name: {"folders": {nas: given}} for name, given in clients.items()}}
-        new, base, changes = self._settings.work_out(proposal)
+        new, base, changes = self._settings.work_out({"clients": proposal})
         return ((new, base) if changes else None), changes
 
     def _prepare_certificate(self, request: Dict[str, Any]) -> _Pending:
@@ -484,9 +516,10 @@ class DeviceService:
         nas = self._known(request)
         now = self._config.nas_configs[nas]
         host, port = _address(now)
-        fingerprint, about = self._try_address(host, port, now.get("verify_ssl", True))
+        found = self._probe(host, port, now.get("verify_ssl", True))
+        fingerprint, about = self._judge(host, port, found)
         if not fingerprint:
-            return self._hold("certificate", nas, [])
+            return self._hold("certificate", nas, [], note=_standing(now, found))
         label = self._runtime.nas_label(nas)
         return self._hold(
             "certificate", nas, [f"{label}: a new certificate", *about], fingerprint=fingerprint
@@ -524,7 +557,7 @@ class DeviceService:
             )
 
     def _apply_edit(self, held: _Pending) -> None:
-        """The clients' folders and the device's own entry are in two files. The policy
+        """What the clients may do and the device's own entry are in two files. The policy
         goes first, because it is refused, with nothing changed, if it is not the one the
         change was worked out on any more."""
         if held.policy is not None:
@@ -537,13 +570,16 @@ class DeviceService:
             if held.policy is None:
                 raise
             raise SettingsError(
-                f"The folders were saved, but not the name and address. {error}"
+                f"What the clients may do was saved, but not the name and address. {error}"
             ) from None
 
     def _apply_entry(self, held: _Pending) -> None:
         fields = dict(held.fields)
         if held.fingerprint:
-            fields.update(certificate_sha256=held.fingerprint, ca_file=None)
+            today = datetime.now().date().isoformat()
+            fields.update(
+                certificate_sha256=held.fingerprint, certificate_approved=today, ca_file=None
+            )
         before = self._config.nas_configs.get(held.nas)
         if not self._config.change_nas(held.nas, fields, new=held.action == "add"):
             raise SettingsError("settings.json could not be changed, so the device was not.")
@@ -552,6 +588,18 @@ class DeviceService:
             return
         if any(before.get(key) != after.get(key) for key in ("base_url", "verify_ssl")):
             self._runtime.nas_changed(held.nas, before)
+
+
+def _standing(cfg: Dict[str, Any], found: Probe) -> str:
+    """What to say of a certificate that is in order."""
+    if not cfg.get("certificate_sha256"):
+        return "Certificate trusted"
+    said = f"{'Self-signed certificate' if found.self_signed else 'Certificate'}, approved"
+    try:
+        day = date.fromisoformat(cfg.get("certificate_approved", ""))
+    except (TypeError, ValueError):
+        return said  # approved before the day was kept
+    return f"{said} {day.day} {day:%B %Y}"
 
 
 def _called(cfg: Dict[str, Any]) -> str:

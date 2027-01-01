@@ -92,7 +92,7 @@ def iter_live_secrets():
 
 
 # Credentials submitted in the tool call being handled right now. A password,
-# OTP code or device token typed into `synology_login` is in none of the other
+# OTP code or device token that an application sends with a call is in none of the other
 # inventories until a login has succeeded, so a validation error or a failed
 # login would otherwise be free to echo it. A ContextVar, not a module-level
 # set, so concurrent calls never see (or clear) each other's values.

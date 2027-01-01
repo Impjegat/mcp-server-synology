@@ -909,7 +909,7 @@ class TestTheSkillKnowsTheNewMode:
         auth = _read("skills/synology-nas/references/auth.md")
         assert "AUTHENTICATION_REQUIRED" in auth and "AUTHORIZATION_DENIED" in auth
         assert "never ask for a NAS password or one-time code" in auth
-        assert "no `synology_login` means manual authentication" in auth
+        assert "No tool signs in" in auth and "synology_login" not in auth
 
     def test_the_main_skill_file_says_signing_in_is_the_users_job(self):
         skill = _read("skills/synology-nas/SKILL.md")
@@ -930,9 +930,7 @@ class TestTheSkillKnowsTheNewMode:
         import mcp_server
 
         server = mcp_server.SynologyMCPServer()
-        logout = next(
-            t for t in server._all_session_tool_definitions() if t.name == "synology_logout"
-        )
+        logout = next(t for t in server._session_tool_definitions() if t.name == "synology_logout")
         assert logout.input_schema["required"] == ["base_url"]
         assert 'synology_logout(base_url="' in _read("skills/synology-nas/references/auth.md")
         assert "synology_logout(nas_name=" not in _read("skills/synology-nas/references/auth.md")

@@ -205,7 +205,7 @@ class TestTheBrokerOverVerifiedTls:
             shares = await session.call_tool("list_shares", {"nas_name": "default"})
 
         by_name = {t.name: t for t in listing}
-        assert by_name["list_shares"].title == "Browse shared folders"
+        assert by_name["list_shares"].title == "File System Operations: Browse shared folders"
         assert "synology_login" not in by_name
         assert status.is_error is False and "manual" in status.content[0].text
         assert shares.is_error is True

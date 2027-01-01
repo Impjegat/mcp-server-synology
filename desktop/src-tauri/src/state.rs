@@ -44,10 +44,11 @@ pub const START_DEADLINE_SECONDS: u64 = 60;
 /// access per client only, one account and one NAS at a time; 11: a log in technical
 /// words that could not be copied from; 12: no request to sign in when the NAS ended a
 /// session; 13: an unused limit of its own beside the NAS's Logout timer;
-/// 14: one set of session times for every NAS). A broker that reports less, or none, is older.
-pub const REQUIRED_LEVEL: u32 = 14;
+/// 14: one set of session times for every NAS; 15: access to folders only, not per
+/// category of tools). A broker that reports less, or none, is older.
+pub const REQUIRED_LEVEL: u32 = 15;
 
-/// The commit this app was built from: the broker version "Update Broker" fetches.
+/// The commit this app was built from: the broker version that a start brings it to.
 pub const BROKER_COMMIT: &str = env!("BROKER_COMMIT");
 
 /// Whether a broker that reports `level` is older than this app needs. `None` is a
@@ -82,8 +83,9 @@ pub struct Inner {
     pub windows_trusts: bool,
     /// The level the broker reported, when its certificate verified.
     pub level: Option<u32>,
-    /// The next start first brings the broker's code to this app's version.
-    pub update_pending: bool,
+    /// Why the broker that was started is not this app's version, if the update before it
+    /// did not work. Cleared by the next start.
+    pub update_notice: String,
     /// Raised by every start and stop. A look at the broker taken under an older value
     /// is out of date: it may have seen a broker that has just been stopped.
     pub generation: u64,
@@ -149,7 +151,10 @@ pub struct Status {
     pub outdated: bool,
     /// This build knows which version to fetch.
     pub can_update: bool,
-    pub update_pending: bool,
+    /// The update at the last start did not work; the version before it was started.
+    pub update_notice: String,
+    /// This app's own version.
+    pub version: &'static str,
 }
 
 impl AppState {
@@ -180,7 +185,7 @@ impl AppState {
                 cert_untrusted: false,
                 windows_trusts: false,
                 level: None,
-                update_pending: false,
+                update_notice: String::new(),
                 generation: 0,
                 stop_check: false,
                 not_answering: false,
@@ -211,7 +216,8 @@ impl AppState {
             ),
             outdated: running && is_outdated(inner.level),
             can_update: launch::commit_ok(BROKER_COMMIT),
-            update_pending: inner.update_pending,
+            update_notice: if running { inner.update_notice.clone() } else { String::new() },
+            version: env!("CARGO_PKG_VERSION"),
         }
     }
 }

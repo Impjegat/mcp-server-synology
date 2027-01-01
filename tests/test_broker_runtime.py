@@ -112,7 +112,7 @@ class TestToolScope:
             ("delete", {"path": "/docs/a.txt"}),
             ("create_file", {"path": "/docs/a.txt"}),
             ("synology_container_stop", {"name": "x"}),
-            ("synology_create_user", {"name": "x", "password": "y"}),
+            ("synology_set_user", {"name": "x", "description": "y"}),
         ]:
             result = await _call(broker, "alice", name, {"nas_name": "nas1", **args})
             assert result.is_error is True

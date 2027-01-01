@@ -13,16 +13,15 @@ Every tool the server can offer, in plain language. The **Tool ID** is the stabl
 
 ### Turning a tool on
 
-- **Restricted mode** is on by default and offers only browsing and monitoring tools, plus sign-in and sign-out. Setting `RESTRICTED_MODE=false` makes every registered tool available: the tools that change things, and also the account and permission tools. Those only read, but a list of every account is a different level of trust from a list of files, so they are off in restricted mode.
-- **A broker client** gets the tools in its policy entry (`tools`), or the default set marked below if it has none. A tool must be allowed by *both* the policy and the broker's restricted mode: to give a client a tool that changes things, restricted mode must be off as well as the tool in that client's entry. It is off when `RESTRICTED_MODE=false`, or when the policy says `"restricted_mode": false`, which wins when present; the private page's write switch sets both together. `synology_login` can never be granted.
+- **Restricted mode** is on by default and offers only browsing and monitoring tools, plus sign-out. Setting `RESTRICTED_MODE=false` makes every registered tool available: the tools that change things, and also the account and permission tools. Those only read, but a list of every account is a different level of trust from a list of files, so they are off in restricted mode.
+- **A broker client** gets the tools in its policy entry (`tools`), or the default set marked below if it has none. A tool must be allowed by *both* the policy and the broker's restricted mode: to give a client a tool that changes things, restricted mode must be off as well as the tool in that client's entry. It is off when `RESTRICTED_MODE=false`, or when the policy says `"restricted_mode": false`, which wins when present; the private page's tick boxes set both together.
 
-## Connection
+## Authentication
 
 | Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
 |---|---|---|---|---|---|
 | Connection status | `synology_status` | Shows which configured NAS units are signed in. It never signs anyone in. | Reads only | No | Yes |
 | Configured NAS units | `synology_list_nas` | Lists the NAS units this server knows about, with their addresses and whether each is signed in. | Reads only | No | Yes |
-| Sign in (legacy mode only) | `synology_login` | Signs in with a username and password given in the call. It exists only in legacy mode: with manual authentication it is not offered at all, because a password must never pass through an AI application. The user signs in on the private page instead. Needs `base_url`, `username`, `password`. Legacy mode only. | Changes things | No | Legacy mode only |
 | Sign out | `synology_logout` | Ends the session with a NAS. Signing in again is done by the user. Needs `base_url`. | Changes things | No | Yes |
 
 Safe examples (the arguments of one call):
@@ -31,7 +30,50 @@ Safe examples (the arguments of one call):
 - `synology_list_nas`: `{}`
 - `synology_logout`: `{"base_url": "https://nas.example:5001"}`
 
-## Health and monitoring
+## File System Operations
+
+| Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
+|---|---|---|---|---|---|
+| Browse shared folders | `list_shares` | Lists the shared folders on a NAS. With manual authentication, only the shares this client may reach are shown. | Reads only | Yes | Yes |
+| List a folder | `list_directory` | Lists what is inside a folder, with type, size and dates. Needs `path`. | Reads only | Yes | Yes |
+| File details | `get_file_info` | Size, dates and type of one file or folder. Says plainly when it does not exist. Needs `path`. | Reads only | Yes | Yes |
+| Search files | `search_files` | Finds files and folders whose names contain some text, inside one folder. A search of a large folder can take a while and is stopped at its time limit. Needs `path`, `pattern`. | Reads only | Yes | Yes |
+| Read a file | `get_file_content` | The text of one file. The content goes to the AI application and its provider. Files over the size limit (1,000,000 bytes unless MAX_FILE_CONTENT_SIZE says otherwise) are refused. Needs `path`. Contents go to the AI provider. | Reads only | Yes | Yes |
+| Rename a file or folder | `rename_file` | Gives one file or folder a new name, in the same place. Needs `path`, `new_name`. | Changes things | Yes | No |
+| Move a file or folder | `move_file` | Moves a file or folder to another folder, or to a new path and name. Needs `source_path`, `destination_path`. | Changes things | Yes | No |
+| Create a file | `create_file` | Creates a new file with the text it is given. Needs `path`. | Changes things | Yes | No |
+| Create a folder | `create_directory` | Creates a new folder inside an existing one. Needs `folder_path`, `name`. | Changes things | Yes | No |
+| Delete a file or folder | `delete` | Deletes a file, or a folder and everything in it. This server cannot undo it. Needs `path`. | Deletes data | Yes | No |
+
+Safe examples (the arguments of one call):
+
+- `list_shares`: `{"nas_name": "nas1"}`
+- `list_directory`: `{"nas_name": "nas1", "path": "/Shared/Documents"}`
+- `get_file_info`: `{"nas_name": "nas1", "path": "/Shared/Documents/report.txt"}`
+- `search_files`: `{"nas_name": "nas1", "path": "/Shared/Documents", "pattern": ".pdf"}`
+- `get_file_content`: `{"nas_name": "nas1", "path": "/Shared/Documents/notes.txt"}`
+
+## Download Station Management
+
+| Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
+|---|---|---|---|---|---|
+| Download Station settings | `ds_get_info` | Download Station's version and settings. | Reads only | Yes | Restricted mode only |
+| List downloads | `ds_list_tasks` | Every download in Download Station with its status. | Reads only | Yes | Restricted mode only |
+| Start a download | `ds_create_task` | Adds a download from a web address or a magnet link. Needs `uri`. | Changes things | Yes | No |
+| Pause downloads | `ds_pause_tasks` | Pauses one or more downloads. Needs `task_ids`. | Changes things | Yes | No |
+| Resume downloads | `ds_resume_tasks` | Resumes one or more paused downloads. Needs `task_ids`. | Changes things | Yes | No |
+| Remove downloads | `ds_delete_tasks` | Removes one or more downloads from Download Station. Needs `task_ids`. | Deletes data | Yes | No |
+| Download speeds | `ds_get_statistics` | Current download and upload speeds. | Reads only | Yes | Restricted mode only |
+| List downloaded files | `ds_list_downloaded_files` | The files in Download Station's destination folder. | Reads only | Yes | Restricted mode only |
+
+Safe examples (the arguments of one call):
+
+- `ds_get_info`: `{"nas_name": "nas1"}`
+- `ds_list_tasks`: `{"nas_name": "nas1"}`
+- `ds_get_statistics`: `{"nas_name": "nas1"}`
+- `ds_list_downloaded_files`: `{"nas_name": "nas1"}`
+
+## Health Monitoring
 
 | Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
 |---|---|---|---|---|---|
@@ -61,50 +103,7 @@ Safe examples (the arguments of one call):
 - `synology_system_log`: `{"nas_name": "nas1"}`
 - `synology_health_summary`: `{"nas_name": "nas1"}`
 
-## Files
-
-| Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
-|---|---|---|---|---|---|
-| Browse shared folders | `list_shares` | Lists the shared folders on a NAS. With manual authentication, only the shares this client may reach are shown. | Reads only | Yes | Yes |
-| List a folder | `list_directory` | Lists what is inside a folder, with type, size and dates. Needs `path`. | Reads only | Yes | Yes |
-| File details | `get_file_info` | Size, dates and type of one file or folder. Says plainly when it does not exist. Needs `path`. | Reads only | Yes | Yes |
-| Search files | `search_files` | Finds files and folders whose names contain some text, inside one folder. A search of a large folder can take a while and is stopped at its time limit. Needs `path`, `pattern`. | Reads only | Yes | Yes |
-| Read a file | `get_file_content` | The text of one file. The content goes to the AI application and its provider. Files over the size limit (1,000,000 bytes unless MAX_FILE_CONTENT_SIZE says otherwise) are refused. Needs `path`. Contents go to the AI provider. | Reads only | Yes | Yes |
-| Rename a file or folder | `rename_file` | Gives one file or folder a new name, in the same place. Needs `path`, `new_name`. | Changes things | Yes | No |
-| Move a file or folder | `move_file` | Moves a file or folder to another folder, or to a new path and name. Needs `source_path`, `destination_path`. | Changes things | Yes | No |
-| Create a file | `create_file` | Creates a new file with the text it is given. Needs `path`. | Changes things | Yes | No |
-| Create a folder | `create_directory` | Creates a new folder inside an existing one. Needs `folder_path`, `name`. | Changes things | Yes | No |
-| Delete a file or folder | `delete` | Deletes a file, or a folder and everything in it. This server cannot undo it. Needs `path`. | Deletes data | Yes | No |
-
-Safe examples (the arguments of one call):
-
-- `list_shares`: `{"nas_name": "nas1"}`
-- `list_directory`: `{"nas_name": "nas1", "path": "/Shared/Documents"}`
-- `get_file_info`: `{"nas_name": "nas1", "path": "/Shared/Documents/report.txt"}`
-- `search_files`: `{"nas_name": "nas1", "path": "/Shared/Documents", "pattern": ".pdf"}`
-- `get_file_content`: `{"nas_name": "nas1", "path": "/Shared/Documents/notes.txt"}`
-
-## Downloads
-
-| Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
-|---|---|---|---|---|---|
-| Download Station settings | `ds_get_info` | Download Station's version and settings. | Reads only | Yes | Restricted mode only |
-| List downloads | `ds_list_tasks` | Every download in Download Station with its status. | Reads only | Yes | Restricted mode only |
-| Start a download | `ds_create_task` | Adds a download from a web address or a magnet link. Needs `uri`. Through the adapter, leave out `password`: the adapter refuses a call that carries a field named like a credential. | Changes things | Yes | No |
-| Pause downloads | `ds_pause_tasks` | Pauses one or more downloads. Needs `task_ids`. | Changes things | Yes | No |
-| Resume downloads | `ds_resume_tasks` | Resumes one or more paused downloads. Needs `task_ids`. | Changes things | Yes | No |
-| Remove downloads | `ds_delete_tasks` | Removes one or more downloads from Download Station. Needs `task_ids`. | Deletes data | Yes | No |
-| Download speeds | `ds_get_statistics` | Current download and upload speeds. | Reads only | Yes | Restricted mode only |
-| List downloaded files | `ds_list_downloaded_files` | The files in Download Station's destination folder. | Reads only | Yes | Restricted mode only |
-
-Safe examples (the arguments of one call):
-
-- `ds_get_info`: `{"nas_name": "nas1"}`
-- `ds_list_tasks`: `{"nas_name": "nas1"}`
-- `ds_get_statistics`: `{"nas_name": "nas1"}`
-- `ds_list_downloaded_files`: `{"nas_name": "nas1"}`
-
-## Containers
+## Container Manager
 
 | Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
 |---|---|---|---|---|---|
@@ -155,7 +154,7 @@ Safe examples (the arguments of one call):
 - `synology_container_network_list`: `{"nas_name": "nas1"}`
 - `synology_container_network_get`: `{"nas_name": "nas1", "name": "bridge"}`
 
-## Sharing and NFS
+## NFS Management
 
 | Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
 |---|---|---|---|---|---|
@@ -170,14 +169,13 @@ Safe examples (the arguments of one call):
 - `synology_nfs_status`: `{"nas_name": "nas1"}`
 - `synology_nfs_list_shares`: `{"nas_name": "nas1"}`
 
-## Users and groups
+## User & Group Management
 
 | Title | Tool ID | What it does | Effect | Sign-in needed | On by default |
 |---|---|---|---|---|---|
 | List users | `synology_list_users` | Every local user. | Reads only | Yes | No |
 | User details | `synology_get_user` | Details of one local user. Needs `name`. | Reads only | Yes | No |
-| Create a user | `synology_create_user` | Creates a local user. It takes a password for the new account. Needs `name`, `password`. Cannot be used through the adapter: it needs `password`, `cannot_chg_passwd`, `passwd_never_expire`, and the adapter refuses a call that carries a field named like a credential. | Changes things | Yes | No |
-| Change a user | `synology_set_user` | Renames a user, changes a password, or enables or disables the account. Needs `name`. Through the adapter, leave out `password`: the adapter refuses a call that carries a field named like a credential. | Changes things | Yes | No |
+| Change a user | `synology_set_user` | Renames a user, changes the description or email, or enables or disables the account. Needs `name`. | Changes things | Yes | No |
 | Delete a user | `synology_delete_user` | Deletes a local user. Needs `name`. | Deletes data | Yes | No |
 | List groups | `synology_list_groups` | Every local group. | Reads only | Yes | No |
 | Group members | `synology_list_group_members` | The members of one group. Needs `group`. | Reads only | Yes | No |

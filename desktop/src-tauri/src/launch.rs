@@ -1,5 +1,5 @@
 //! Running things as the broker's own Windows account, with no terminal window: the
-//! broker itself, and the one git line that updates its code.
+//! broker itself, and the two git lines that look at its code and update it.
 //!
 //! This is what `runas /user:...` does in the old shortcut. The account's password is
 //! typed into the app, handed to `CreateProcessWithLogonW` and wiped. It is never
@@ -69,13 +69,17 @@ const INSTALL_FAILED: u32 = 23;
 /// How long the update may take before it is given up on and ended.
 pub const UPDATE_LIMIT: Duration = Duration::from_secs(180);
 
+/// The same for the look at whether there is anything to update.
+pub const CHECK_LIMIT: Duration = Duration::from_secs(20);
+
 /// Why an update did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateError {
-    /// Windows would not run anything as the account (a wrong password, say): nothing
-    /// was tried, so the update is still to do.
+    /// Windows would not run anything as the account (a wrong password, say), so the
+    /// broker cannot be started either.
     NotStarted(String),
-    /// The update ran and failed, or could never have run.
+    /// The update ran and failed, or could never have run. The broker's code is as it
+    /// was, so that version can still be started.
     Failed(String),
 }
 
@@ -90,14 +94,47 @@ pub fn commit_ok(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Git on the broker's checkout, as the start of a command, if every part of it is
+/// plainly what it should be. `checkout` is given without a closing slash.
+fn git_in(git: &str, checkout: &str, commit: &str) -> Result<String, String> {
+    if !commit_ok(commit) {
+        return Err("This build of the app does not know which broker version to fetch.".to_string());
+    }
+    if !plain_path(checkout) || !Path::new(checkout).is_absolute() {
+        return Err(
+            "broker_checkout must be a full path with none of these characters: \" % & | < > ^ !"
+                .to_string(),
+        );
+    }
+    if !plain_path(git) {
+        return Err("The path to git contains a character that is not allowed.".to_string());
+    }
+    // The checkout belongs to the broker's account and nobody else can write to it, so
+    // git's ownership check has nothing to add; without this, a checkout whose owner is
+    // recorded as an administrator would stop the update with an error nobody sees.
+    Ok(format!("\"{git}\" -c safe.directory=* -C \"{checkout}\""))
+}
+
+/// The line that asks whether the broker's checkout already holds `commit`, as what it is
+/// at or as something older: it exits with 0 then, and nothing is to be done. So an older
+/// app never takes a newer broker back. It reads only, and needs no network.
+pub fn check_command_line(git: &str, checkout: &str, commit: &str) -> Result<String, String> {
+    let git = git_in(git, checkout.trim().trim_end_matches(['\\', '/']), commit)?;
+    Ok(format!("cmd.exe /d /s /c \"{git} merge-base --is-ancestor {commit} HEAD\""))
+}
+
 /// The one line that brings the broker's checkout to `commit`: fetch exactly that
-/// commit from the checkout's own `origin`, switch to it, then install what that
-/// commit's `requirements.txt` asks for into the broker's own Python (its venv), so a
-/// new dependency does not stop the broker from starting. Nothing else is fetched or
-/// run, and each of the four values is refused unless it is plainly what it should be,
-/// because this line runs as the broker's account.
+/// commit from the checkout's own `origin`, install what that commit's
+/// `requirements.txt` asks for into the broker's own Python (its venv), so a new
+/// dependency does not stop the broker from starting, and only then switch to it. So
+/// until every step has worked the code is the one it was, and that version can still be
+/// started. Nothing else is fetched or run, and each of the four values is refused unless
+/// it is plainly what it should be, because this line runs as the broker's account.
 ///
-/// It goes through `cmd.exe` so that both steps run under one sign-in and git is found
+/// The new `requirements.txt` is written inside the checkout's `.git` folder, which is no
+/// part of the code.
+///
+/// It goes through `cmd.exe` so that all steps run under one sign-in and git is found
 /// the way that account finds it. What keeps that safe:
 /// - `/d` skips any AutoRun command, and `/s` makes cmd drop only the outermost pair of
 ///   quotes and take the rest as written;
@@ -114,19 +151,8 @@ pub fn update_command_line(
     commit: &str,
     python: &str,
 ) -> Result<String, String> {
-    if !commit_ok(commit) {
-        return Err("This build of the app does not know which broker version to fetch.".to_string());
-    }
     let checkout = checkout.trim().trim_end_matches(['\\', '/']);
-    if !plain_path(checkout) || !Path::new(checkout).is_absolute() {
-        return Err(
-            "broker_checkout must be a full path with none of these characters: \" % & | < > ^ !"
-                .to_string(),
-        );
-    }
-    if !plain_path(git) {
-        return Err("The path to git contains a character that is not allowed.".to_string());
-    }
+    let git = git_in(git, checkout, commit)?;
     let python = python.trim();
     // A program on a drive of this PC, called python.exe: not a share elsewhere, and not
     // some other program this line would run as the broker's account.
@@ -142,41 +168,35 @@ pub fn update_command_line(
                 .to_string(),
         );
     }
-    // The checkout belongs to the broker's account and nobody else can write to it, so
-    // git's ownership check has nothing to add; without this, a checkout whose owner is
-    // recorded as an administrator would stop the update with an error nobody sees.
-    let git = format!("\"{git}\" -c safe.directory=* -C \"{checkout}\"");
     // `pip install -r` leaves what is already there alone and needs no network when
     // nothing is missing, so an update that adds no dependency costs nothing here.
+    let wanted = format!("\"{checkout}\\.git\\new-requirements.txt\"");
     let pip = format!(
-        "\"{python}\" -m pip install --quiet --no-input --disable-pip-version-check -r \"{checkout}\\requirements.txt\""
+        "\"{python}\" -m pip install --quiet --no-input --disable-pip-version-check -r {wanted}"
     );
     Ok(format!(
         "cmd.exe /d /s /c \"({git} fetch --quiet origin {commit} || exit {FETCH_FAILED}) && \
-         ({git} checkout --quiet --detach {commit} || exit {SWITCH_FAILED}) && \
-         ({pip} || exit {INSTALL_FAILED})\""
+         ({git} show {commit}:requirements.txt > {wanted} || exit {INSTALL_FAILED}) && \
+         ({pip} || exit {INSTALL_FAILED}) && \
+         ({git} checkout --quiet --detach {commit} || exit {SWITCH_FAILED})\""
     ))
+}
+
+/// What to say when the update did not work and the version before it is started.
+fn previous_version(what: &str) -> String {
+    format!(
+        "The new version could not be {what}, so the previous one is running. The app tries \
+         again at the next start."
+    )
 }
 
 /// What a non-zero exit of the update line means, in words.
 pub fn explain_update(code: u32) -> String {
     match code {
-        // Git's own words are not seen here, so the three things it can mean are all
-        // said. The last is the one a person cannot check for themselves: an app built
-        // from a commit that was never pushed has nothing to fetch.
-        FETCH_FAILED => "The update could not be downloaded. Either this PC is offline, Git is \
-                         not installed for the broker's account, or this version of the app \
-                         is not on GitHub yet."
-            .to_string(),
-        SWITCH_FAILED => "The update was downloaded but could not be switched to. The broker's \
-                          folder may hold changes of its own."
-            .to_string(),
-        INSTALL_FAILED => "The broker's code was updated, but what it needs could not be \
-                           installed into its Python (broker_python): this PC may be offline, \
-                           that Python may be missing, or a package could not be installed. \
-                           The broker may not start until this works."
-            .to_string(),
-        other => format!("The update ended with error code {other}."),
+        FETCH_FAILED => previous_version("downloaded"),
+        // The checkout holds changes of its own, or a package could not be installed.
+        SWITCH_FAILED | INSTALL_FAILED => previous_version("installed"),
+        other => format!("{} (error {other})", previous_version("installed")),
     }
 }
 
@@ -194,7 +214,7 @@ pub fn find_git() -> String {
 }
 
 #[cfg(windows)]
-pub use win::{spawn, update, Owned};
+pub use win::{needs_update, spawn, update, Owned};
 
 #[cfg(windows)]
 mod win {
@@ -218,8 +238,9 @@ mod win {
     use zeroize::Zeroizing;
 
     use super::{
-        command_line, explain_error, explain_update, find_git, split_account,
-        update_command_line, UpdateError, UPDATE_LIMIT,
+        check_command_line, command_line, explain_error, explain_update, find_git,
+        previous_version, split_account, update_command_line, UpdateError, CHECK_LIMIT,
+        UPDATE_LIMIT,
     };
 
     fn wide(text: &str) -> Vec<u16> {
@@ -314,6 +335,25 @@ mod win {
             .map_err(|code| explain_error(code, account, start_command))
     }
 
+    /// Whether the broker's checkout has yet to be brought to `commit`. If that cannot be
+    /// told it has: the update itself then finds out what is wrong.
+    pub fn needs_update(
+        account: &str,
+        password: &str,
+        checkout: &str,
+        commit: &str,
+    ) -> Result<bool, UpdateError> {
+        let line =
+            check_command_line(&find_git(), checkout, commit).map_err(UpdateError::Failed)?;
+        let running = start(account, password, &line, system_root().as_deref(), true)
+            .map_err(|code| UpdateError::NotStarted(explain_error(code, account, "cmd.exe")))?;
+        let found = running.wait(CHECK_LIMIT);
+        if found.is_none() {
+            let _ = running.terminate();
+        }
+        Ok(found != Some(0))
+    }
+
     /// Bring the broker's checkout to `commit` (see `update_command_line`) as `account`,
     /// and wait for that to finish. It is ended with the app, and after `UPDATE_LIMIT`.
     pub fn update(
@@ -332,12 +372,7 @@ mod win {
             Some(code) => Err(UpdateError::Failed(explain_update(code))),
             None => {
                 let _ = running.terminate();
-                Err(UpdateError::Failed(format!(
-                    "The update did not finish within {} minutes and was stopped. If it had got as \
-                     far as installing what the broker needs, its code is already switched: \
-                     press Update Broker again when the connection is better.",
-                    UPDATE_LIMIT.as_secs() / 60
-                )))
+                Err(UpdateError::Failed(previous_version("downloaded in time")))
             }
         }
     }
@@ -513,7 +548,7 @@ mod tests {
     const PYTHON: &str = r"C:\SynologyBroker\app\venv\Scripts\python.exe";
 
     #[test]
-    fn the_update_fetches_exactly_one_commit_and_switches_to_it() {
+    fn the_update_fetches_one_commit_and_switches_to_it_last() {
         let line = update_command_line(
             r"C:\Program Files\Git\cmd\git.exe",
             r"C:\SynologyBroker\app\mcp-server-synology",
@@ -523,13 +558,15 @@ mod tests {
         .unwrap();
         let git = "\"C:\\Program Files\\Git\\cmd\\git.exe\" -c safe.directory=* -C \"C:\\SynologyBroker\\app\\mcp-server-synology\"";
         let pip = "\"C:\\SynologyBroker\\app\\venv\\Scripts\\python.exe\" -m pip install --quiet \
-                   --no-input --disable-pip-version-check -r \"C:\\SynologyBroker\\app\\mcp-server-synology\\requirements.txt\"";
+                   --no-input --disable-pip-version-check -r";
+        let wanted = "\"C:\\SynologyBroker\\app\\mcp-server-synology\\.git\\new-requirements.txt\"";
         assert_eq!(
             line,
             format!(
                 "cmd.exe /d /s /c \"({git} fetch --quiet origin {COMMIT} || exit 21) && \
-                 ({git} checkout --quiet --detach {COMMIT} || exit 22) && \
-                 ({pip} || exit 23)\""
+                 ({git} show {COMMIT}:requirements.txt > {wanted} || exit 23) && \
+                 ({pip} {wanted} || exit 23) && \
+                 ({git} checkout --quiet --detach {COMMIT} || exit 22)\""
             )
         );
     }
@@ -538,7 +575,14 @@ mod tests {
     fn a_trailing_slash_on_the_checkout_cannot_swallow_its_closing_quote() {
         let line = update_command_line("git", "C:\\broker\\app\\", COMMIT, PYTHON).unwrap();
         assert!(line.contains("-C \"C:\\broker\\app\" fetch"), "{line}");
-        assert!(line.contains("-r \"C:\\broker\\app\\requirements.txt\""), "{line}");
+        assert!(line.contains("-r \"C:\\broker\\app\\.git\\new-requirements.txt\""), "{line}");
+        assert_eq!(
+            check_command_line("git", "C:\\broker\\app\\", COMMIT).unwrap(),
+            format!(
+                "cmd.exe /d /s /c \"\"git\" -c safe.directory=* -C \"C:\\broker\\app\" \
+                 merge-base --is-ancestor {COMMIT} HEAD\""
+            )
+        );
     }
 
     #[test]
@@ -546,6 +590,7 @@ mod tests {
         let good = r"C:\SynologyBroker\app";
         for commit in ["", "main", "HEAD; calc", "0123456789abcdef0123456789abcdef0123456\""] {
             assert!(update_command_line("git", good, commit, PYTHON).is_err(), "commit {commit:?}");
+            assert!(check_command_line("git", good, commit).is_err(), "commit {commit:?}");
         }
         for checkout in [
             "",
@@ -561,6 +606,7 @@ mod tests {
             "C:\\a\nb",
         ] {
             assert!(update_command_line("git", checkout, COMMIT, PYTHON).is_err(), "checkout {checkout:?}");
+            assert!(check_command_line("git", checkout, COMMIT).is_err(), "checkout {checkout:?}");
             // The same rules for the broker's Python.
             assert!(update_command_line("git", good, COMMIT, checkout).is_err(), "python {checkout:?}");
         }
@@ -585,15 +631,16 @@ mod tests {
 
     #[test]
     fn a_failed_update_is_explained_in_words() {
-        assert!(explain_update(21).contains("could not be downloaded"));
-        // Each of the three causes is named, the unpushed build among them.
-        for cause in ["offline", "Git is not installed", "not on GitHub yet"] {
-            assert!(explain_update(21).contains(cause), "{cause} is not mentioned");
+        assert_eq!(
+            explain_update(21),
+            "The new version could not be downloaded, so the previous one is running. The app \
+             tries again at the next start."
+        );
+        for code in [22, 23, 7] {
+            assert!(explain_update(code).contains("could not be installed"), "{code}");
+            assert!(explain_update(code).contains("the previous one is running"), "{code}");
         }
-        assert!(explain_update(22).contains("could not be switched to"));
-        assert!(explain_update(23).contains("could not be"));
-        assert!(explain_update(23).contains("broker_python"));
-        assert!(explain_update(7).contains("error code 7"));
+        assert!(explain_update(7).contains("error 7"));
     }
 
     /// The update line, run for real against a throwaway repository (as this account:
@@ -697,9 +744,26 @@ mod tests {
             assert_eq!(run(&line), 0);
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), second);
             assert_eq!(std::fs::read_to_string(checkout.join("broker.txt")).unwrap(), "second");
+            assert!(git(&checkout, &["status", "--porcelain"]).is_empty(), "something was left");
             // Doing it again changes nothing and is not an error.
             assert_eq!(run(&line), 0);
             assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), second);
+        }
+
+        #[test]
+        fn only_a_checkout_without_the_commit_needs_the_update() {
+            let Some((_scratch, checkout, first, second)) = scene("check") else { return };
+            let check = |commit: &str| {
+                run(&check_command_line(&find_git(), checkout.to_str().unwrap(), commit).unwrap())
+            };
+            assert_ne!(check(&second), 0, "the newer commit is not there yet");
+            assert_eq!(check(&first), 0, "it is there already");
+            git(&checkout, &["checkout", "--quiet", "--detach", &second]);
+            assert_eq!(check(&second), 0);
+            // An older app beside a newer broker does not take it back.
+            assert_eq!(check(&first), 0);
+            // A commit git has never heard of is one to fetch.
+            assert_ne!(check("0123456789abcdef0123456789abcdef01234567"), 0);
         }
 
         /// Every character a Windows folder name may hold that means something to
@@ -745,8 +809,7 @@ mod tests {
         #[test]
         fn a_checkout_with_changes_of_its_own_is_left_alone() {
             let Some((_scratch, checkout, first, second)) = scene("dirty") else { return };
-            // Never reached: these fail before the install step.
-            let py = super::PYTHON.to_string();
+            let Some(py) = python() else { return };
             std::fs::write(checkout.join("broker.txt"), "edited by hand").unwrap();
             let line = update_command_line(&find_git(), checkout.to_str().unwrap(), &second, &py).unwrap();
             assert_eq!(run(&line), 22);
@@ -759,15 +822,16 @@ mod tests {
         }
 
         #[test]
-        fn a_python_that_cannot_install_is_its_own_failure_after_the_switch() {
-            let Some((scratch, checkout, _, second)) = scene("no python") else { return };
+        fn a_python_that_cannot_install_leaves_the_code_as_it_was() {
+            let Some((scratch, checkout, first, second)) = scene("no python") else { return };
             let missing = scratch.0.join("no such venv").join("python.exe");
             let line =
                 update_command_line(&find_git(), checkout.to_str().unwrap(), &second, missing.to_str().unwrap())
                     .unwrap();
             assert_eq!(run(&line), 23);
-            // The code was switched; only the install failed, and the message says so.
-            assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), second);
+            // So the version that is there can still be started.
+            assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first);
+            assert!(git(&checkout, &["status", "--porcelain"]).is_empty());
         }
 
         #[test]

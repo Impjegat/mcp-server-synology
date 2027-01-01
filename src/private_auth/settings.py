@@ -1,11 +1,11 @@
 # src/private_auth/settings.py - What the owner may change from the private page.
 #
 # Two things, and only these: how long sessions last (the owner's own sign-in to the
-# page, and the NAS sessions the broker holds), and which folders each client may reach
-# on each NAS, with whether it may change files there and, separately, delete them.
-# Everything else in the policy (who the clients are, their token digests, when their
-# grant ends, the denied folders, any tool outside the file-changing set) is carried over
-# exactly as the administrator wrote it. The NAS units themselves are the page's devices
+# page, and the NAS sessions the broker holds), and what each client may do on each NAS:
+# the folders it may reach, with whether it may change files there and, separately, delete
+# them, and which of the other tools it may call. Everything else in the policy (who the
+# clients are, their token digests, when their grant ends, the denied folders) is carried
+# over exactly as the administrator wrote it. The NAS units themselves are the page's devices
 # section (devices.py).
 #
 # A change is worked out on the policy file's JSON, validated by `parse_policy`
@@ -20,12 +20,13 @@ import json
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Container, Dict, List, Mapping, Tuple
+from typing import Any, Callable, Container, Dict, FrozenSet, Iterable, List, Mapping, Tuple
 
 from broker.file_policy import DELETE, WRITE
 from broker.policy import (
     DEFAULT_TOOLS,
     DELETE_TOOLS,
+    DISCONNECT_TOOL,
     WRITE_TOOLS,
     ClientPolicy,
     PolicyError,
@@ -36,6 +37,7 @@ from broker.policy import (
 )
 from broker.policy_store import PolicyStore
 from broker.runtime import BrokerRuntime
+from tool_catalog import CATALOG, CATEGORIES, LEVELS
 
 
 class SettingsError(ValueError):
@@ -64,7 +66,7 @@ _SESSION_FIELDS: Dict[str, Tuple[str, int, int, int, str]] = {
 # How long a session may be unused is not here: that is the NAS's own Logout timer.
 _NAS_SESSION_FIELDS: Dict[str, Tuple[str, int, int, int, str]] = {
     "absolute_hours": ("absolute_seconds", 3600, 300, 7 * _DAY, "end a session after"),
-    "pending_minutes": ("pending_seconds", 60, 60, _DAY, "keep a request to sign in for"),
+    "pending_minutes": ("pending_seconds", 60, 60, _DAY, "keep the sign-in request banner for"),
 }
 _MAX_FOLDERS = 50
 _MAX_FOLDER_LENGTH = 1024
@@ -124,6 +126,47 @@ def _apply_nas_sessions(
             seconds = _seconds(value, unit, least, most, f"{nas_label(nas)}: {label}")
             session = new.setdefault("session", {})
             session.setdefault("by_nas", {}).setdefault(nas, {})[key] = seconds
+
+
+# The tools that are ticked by themselves. Those of files follow the folders instead: a
+# client may read in every folder it has, and change or delete where the folder says so.
+TICKED_TOOLS = frozenset(name for name, found in CATALOG.items() if found.category != "files")
+
+
+def ticked_of(entry: Mapping[str, Any], nas: str) -> FrozenSet[str]:
+    """Which of `TICKED_TOOLS` a client's entry gives it on one NAS."""
+    if nas not in entry.get("nas", []):
+        return frozenset()
+    own = {DISCONNECT_TOOL} if entry.get("disconnect", True) else set()
+    return (listed_tools(entry, nas) - {DISCONNECT_TOOL} | own) & TICKED_TOOLS
+
+
+def _list_tools(entry: Dict[str, Any], nas: str, tools: Iterable[str]) -> None:
+    """Write the tools a client's entry lists for one NAS."""
+    if len(entry["nas"]) > 1 or nas in entry.get("tools_by_nas", {}):
+        entry.setdefault("tools_by_nas", {})[nas] = sorted(tools)
+    else:
+        entry["tools"] = sorted(tools)
+
+
+def _tick_tools(entry: Dict[str, Any], nas: str, label: str, given: List[Any]) -> bool:
+    """Give a client exactly the tools `given` of those that are ticked by themselves, on
+    one NAS, and say whether that changed anything. Signing out is one setting for all of
+    the client's NAS units."""
+    if not all(isinstance(name, str) for name in given):
+        raise SettingsError(f"{label}: an unexpected tool was given. Reload this page.")
+    wanted = frozenset(given)
+    if wanted - TICKED_TOOLS:
+        raise SettingsError(f"{label}: an unexpected tool was given. Reload this page.")
+    if wanted == ticked_of(entry, nas):
+        return False
+    if (DISCONNECT_TOOL in wanted) != entry.get("disconnect", True):
+        entry["disconnect"] = DISCONNECT_TOOL in wanted
+    listed = listed_tools(entry, nas)
+    new = (listed - TICKED_TOOLS) | (wanted - {DISCONNECT_TOOL})
+    if new != listed - {DISCONNECT_TOOL}:
+        _list_tools(entry, nas, new)
+    return True
 
 
 def _tools_anywhere(entry: Mapping[str, Any]) -> set:
@@ -202,9 +245,11 @@ def apply_proposal(
     """The policy document with `proposal` applied, as a new dict; `document` is not
     changed. Raises `SettingsError` for anything the page may not change.
 
-    `proposal` is `{"session": {...}, "nas_sessions": {nas: {...}}, "clients": {name: {"folders": {nas: [{"path": str,
-    "write": bool, "delete": bool}]}}}}`, every part optional. A NAS of `known_nas` that
-    the client does not have yet is given to it with its first folder there."""
+    `proposal` is `{"session": {...}, "nas_sessions": {nas: {...}}, "clients": {name:
+    {"folders": {nas: [{"path": str, "write": bool, "delete": bool}]}, "tools": {nas:
+    [name]}}}}`, every part optional; `tools` is all that is ticked of `TICKED_TOOLS`. A
+    NAS of `known_nas` that the client does not have yet is given to it with its first
+    folder or tool there."""
     if not isinstance(proposal, dict) or set(proposal) - {"session", "nas_sessions", "clients"}:
         raise SettingsError("the change is not in the expected shape")
     new = copy.deepcopy(dict(document))
@@ -232,12 +277,29 @@ def apply_proposal(
         entry = clients.get(name) if isinstance(clients, dict) else None
         if not isinstance(entry, dict):
             raise SettingsError("a client that is not in the policy was named")
-        if not isinstance(change, dict) or set(change) - {"folders"}:
+        if not isinstance(change, dict) or set(change) - {"folders", "tools"}:
             raise SettingsError(f"{name}: an unexpected setting was given")
 
         folders_in = change.get("folders", {})
         if not isinstance(folders_in, dict):
             raise SettingsError(f"{name}: folders must be given per NAS")
+        tools_in = change.get("tools", {})
+        if not isinstance(tools_in, dict) or not all(
+            isinstance(given, list) for given in tools_in.values()
+        ):
+            raise SettingsError(f"{name}: tools must be given per NAS")
+        # With nothing ticked on a NAS that is new to the client, it gets what a new NAS
+        # always gets (`give_nas`), if it is given a folder there.
+        tools_in = {
+            nas: given for nas, given in tools_in.items() if given or nas in entry.get("nas", [])
+        }
+        for nas in tools_in:
+            if nas not in entry.get("nas", []):
+                if nas not in known_nas:
+                    raise SettingsError("A device was removed meanwhile. Reload this page.")
+                give_nas(entry, nas)
+                if entry.get("disconnect", True):  # not this NAS's to change
+                    tools_in[nas] = [*tools_in[nas], DISCONNECT_TOOL]
         for nas, listed in folders_in.items():
             wanted = _clean_folders(f"{name} on {nas_label(nas)}", listed)
             if nas not in entry.get("nas", []):
@@ -254,10 +316,7 @@ def apply_proposal(
             tools = listed_tools(entry, nas)
             rest = tools - WRITE_TOOLS - DELETE_TOOLS
             if rest != tools:
-                if len(entry["nas"]) > 1 or nas in entry.get("tools_by_nas", {}):
-                    entry.setdefault("tools_by_nas", {})[nas] = sorted(rest)
-                else:
-                    entry["tools"] = sorted(rest)
+                _list_tools(entry, nas, rest)
             folders = entry.setdefault("folders", {})
             if wanted:
                 folders[nas] = [
@@ -267,6 +326,9 @@ def apply_proposal(
             else:
                 folders.pop(nas, None)
             touched_tools = True
+
+        for nas, given in tools_in.items():
+            touched_tools |= _tick_tools(entry, nas, f"{name} on {nas_label(nas)}", given)
 
     if touched_tools:
         # A tool that restricted mode hides needs restricted mode off. The policy says
@@ -289,6 +351,18 @@ def access_text(write: bool, delete: bool) -> str:
     if delete:
         return "read, write and delete"
     return "read and write" if write else "read only"
+
+
+def _tool_changes(was: FrozenSet[str], now: FrozenSet[str]) -> List[str]:
+    """What differs between two sets of ticked tools, a line per category."""
+    lines = []
+    for key, category in CATEGORIES:
+        names = [name for name, found in CATALOG.items() if found.category == key]
+        for change, tools in (("turned on", now - was), ("turned off", was - now)):
+            titles = [CATALOG[name].title for name in names if name in tools]
+            if titles:
+                lines.append(f"{category}, {change}: {', '.join(titles)}")
+    return lines
 
 
 def describe_changes(
@@ -325,6 +399,8 @@ def describe_changes(
             where = f"{name} on {nas_label(nas)}"
             if nas not in before.get("nas", []):
                 lines.append(f"{where}: may use this device")
+                before = copy.deepcopy(dict(before))  # from here on, as a new NAS starts
+                give_nas(before, nas)
             was, now = folders_of(before, nas), folders_of(entry, nas)
             for path in [*now, *(path for path in was if path not in now)]:
                 if path not in now:
@@ -336,6 +412,10 @@ def describe_changes(
                         f"{where}: {path} is now {access_text(*now[path])} "
                         f"(was {access_text(*was[path])})"
                     )
+            lines += [
+                f"{where}: {line}"
+                for line in _tool_changes(ticked_of(before, nas), ticked_of(entry, nas))
+            ]
     if old.get("restricted_mode") != new.get("restricted_mode"):
         lines.append(
             "The broker leaves restricted mode (a client now has tools it hides)"
@@ -355,6 +435,8 @@ def digest_of(document: Mapping[str, Any]) -> str:
 class Prepared:
     digest: str
     changes: List[str]
+    # When nothing changes: what to tell the owner, if there is something good to say.
+    note: str = ""
 
 
 class SettingsService:
@@ -369,11 +451,14 @@ class SettingsService:
         runtime: BrokerRuntime,
         restricted_allows: Callable[[str], bool],
         *,
+        levels: Mapping[str, str],
         clock: Callable[[], float] = time.monotonic,
     ):
         self._store = store
         self._runtime = runtime
         self._restricted_allows = restricted_allows
+        # READ, WRITE or DELETE of each tool there is (`tool_catalog.levels`).
+        self._levels = levels
         self._clock = clock
         self._lock = threading.Lock()
         # digest -> (new document, the document it was based on, changes, expires)
@@ -399,6 +484,8 @@ class SettingsService:
                             {"path": path, "write": write, "delete": delete}
                             for path, (write, delete) in client_folders(client, nas).items()
                         ],
+                        "has": nas in client.nas,
+                        "tools": sorted(client.allowed_tools(nas)) if nas in client.nas else [],
                     }
                     for nas, label in self._runtime.nas_labels().items()
                 ],
@@ -421,8 +508,20 @@ class SettingsService:
                 for idle in [self._runtime.nas_idle_seconds(nas)]
             },
             "clients": clients,
+            "categories": self.categories(),
             "restricted_mode": policy.restricted_mode,
         }
+
+    def categories(self) -> List[Dict[str, Any]]:
+        """The tools there are, for the page: by category, and there by level."""
+        shown = []
+        for key, name in CATEGORIES:
+            by_level: Dict[str, List[Dict[str, str]]] = {level: [] for level in LEVELS}
+            for tool, level in self._levels.items():
+                if CATALOG[tool].category == key:
+                    by_level[level].append({"tool": tool, "title": CATALOG[tool].title})
+            shown.append({"key": key, "name": name, "levels": by_level})
+        return shown
 
     def work_out(self, proposal: Any) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
         """The policy with `proposal` applied, checked; the policy it was based on; and
@@ -471,9 +570,9 @@ class SettingsService:
         """What the owner's log calls the change `digest` names."""
         with self._lock:
             held = self._pending.get(digest)
-        # Only the folders come with the clients; the rest is on the Security tab.
-        folders = held is not None and held[0].get("clients") != held[1].get("clients")
-        return "Changed the clients' folders" if folders else "Changed the security settings"
+        # Folders and tools come with the clients; the rest is on the Security tab.
+        access = held is not None and held[0].get("clients") != held[1].get("clients")
+        return "Changed what the clients may do" if access else "Changed the security settings"
 
     def commit(self, digest: str) -> List[str]:
         """Save and apply the change `digest` names, after the passkey confirmed it.

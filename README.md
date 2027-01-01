@@ -218,22 +218,27 @@ If you prefer not to use Docker:
 
 ## 🛠️ Available MCP Tools
 
-**Restricted mode** (the default) offers only the tools in the middle column below; the rest are hidden from tool discovery and refused if called by name. Set `RESTRICTED_MODE=false` to enable them all.
+The tools by category and by what they do. These are the categories and the Read, Write and Delete ticks of the private page's Settings, and the category also stands in front of each tool's name in your AI application ("Container Manager: Stop a container").
 
-| Domain | Available in restricted mode | Hidden until `RESTRICTED_MODE=false` |
-|---|---|---|
-| Authentication | all four (once a NAS is configured, `synology_login` only works for a NAS already in your configuration) | — |
-| File System | `list_shares`, `list_directory`, `get_file_info`, `search_files`, `get_file_content` | `create_file`, `create_directory`, `delete`, `rename_file`, `move_file` |
-| Download Station | `ds_get_info`, `ds_list_tasks`, `ds_get_statistics`, `ds_list_downloaded_files` | `ds_create_task`, `ds_pause_tasks`, `ds_resume_tasks`, `ds_delete_tasks` |
-| Health Monitoring | all | — |
-| Container Manager | listing and inspection: containers (`list`, `get`, `logs`, `resource`), projects (`list`, `get`), images (`list`, `get`), registries (`list`, `search`, `tags`), networks (`list`, `get`) | starting, stopping, restarting and deleting containers; creating, updating, running and deleting projects; deleting and pulling images; registry download; creating and deleting networks |
-| NFS and shared folders | `synology_nfs_status`, `synology_nfs_list_shares` | `synology_nfs_enable`, `synology_nfs_set_permission`, `synology_create_share` |
-| User & Group Management | none | all of them, including the read-only listings (enumerating accounts and permissions is treated as a separate trust level) |
+| Category | Read | Write | Delete |
+|---|---|---|---|
+| **Authentication** | `synology_status`, `synology_list_nas` | `synology_logout` | – |
+| **File System Operations** | `list_shares`, `list_directory`, `get_file_info`, `search_files`, `get_file_content` | `rename_file`, `move_file`, `create_file`, `create_directory` | `delete` |
+| **Download Station Management** | `ds_get_info`, `ds_list_tasks`, `ds_get_statistics`, `ds_list_downloaded_files` | `ds_create_task`, `ds_pause_tasks`, `ds_resume_tasks` | `ds_delete_tasks` |
+| **Health Monitoring** | `synology_health_summary`, `synology_system_info`, `synology_utilization`, `synology_disk_health`, `synology_disk_smart`, `synology_volume_status`, `synology_storage_pool`, `synology_network`, `synology_ups`, `synology_services`, `synology_system_log` | – | – |
+| **Container Manager** | `synology_container_list`, `synology_container_get`, `synology_container_logs`, `synology_container_resource`, `synology_container_project_list`, `synology_container_project_get`, `synology_container_image_list`, `synology_container_image_get`, `synology_container_registry_list`, `synology_container_registry_search`, `synology_container_registry_tags`, `synology_container_network_list`, `synology_container_network_get` | `synology_container_start`, `synology_container_stop`, `synology_container_restart`, `synology_container_project_create`, `synology_container_project_update`, `synology_container_project_start`, `synology_container_project_stop`, `synology_container_project_restart`, `synology_container_project_build`, `synology_container_project_clean`, `synology_container_image_pull`, `synology_container_registry_download`, `synology_container_network_create` | `synology_container_delete`, `synology_container_project_delete`, `synology_container_image_delete`, `synology_container_network_delete` |
+| **NFS Management** | `synology_nfs_status`, `synology_nfs_list_shares` | `synology_nfs_enable`, `synology_nfs_set_permission`, `synology_create_share` | – |
+| **User & Group Management** | `synology_list_users`, `synology_get_user`, `synology_list_groups`, `synology_list_group_members`, `synology_get_user_permissions` | `synology_set_user`, `synology_add_user_to_group`, `synology_remove_user_from_group`, `synology_set_user_permissions` | `synology_delete_user` |
+
+**Restricted mode** (the default) offers only the tools under Read, and signing out. The read tools of User & Group Management are hidden too, because listing accounts and permissions is treated as a separate trust level. Hidden tools are left out of tool discovery and refused if called by name. Set `RESTRICTED_MODE=false` to enable them all; with manual authentication, ticking such a tool on the private page does that for you.
+
+A container can be given any folder of the NAS, also one that a client may not reach itself, so give Write on Container Manager only to an application you trust with the whole NAS.
+
+No tool takes a password: one must never pass through an AI application. So nothing here signs in to the NAS, creates a user account or changes a password.
 
 ### 🔐 Authentication
 - **`synology_status`** - Check authentication status and active sessions
 - **`synology_list_nas`** - List all configured NAS units from settings.json
-- **`synology_login`** - Authenticate with Synology NAS *(legacy mode only; with manual authentication it does not exist, because a password must never pass through an AI application)*
 - **`synology_logout`** - Logout from session *(conditional)*
 
 Every tool also has a plain-language title and a category: see [`docs/TOOL_CATALOG.md`](docs/TOOL_CATALOG.md), which is generated from the tool registry and says which tools are on by default, which only read, and which return text that goes to the AI provider.
@@ -423,15 +428,9 @@ These need an administrator account and are all hidden in restricted mode.
 - **`synology_list_users`** - List all local users
 - **`synology_get_user`** - Get details of one user
   - `name` (required): Username
-- **`synology_create_user`** - Create a local user
-  - `name` (required): Username
-  - `password` (required): Password
-  - `description`, `email` (optional)
-  - `cannot_chg_passwd` (optional): Prevent the user changing their password (default: false)
-  - `passwd_never_expire` (optional): Password never expires (default: true)
-- **`synology_set_user`** - Modify a user (rename, change password, enable/disable)
+- **`synology_set_user`** - Modify a user (rename, change details, enable/disable)
   - `name` (required): User to modify
-  - `new_name`, `password`, `description`, `email` (optional)
+  - `new_name`, `description`, `email` (optional)
   - `expired` (optional): `normal` to enable, `now` to disable
 - **`synology_delete_user`** - Delete a local user
   - `name` (required): Username
@@ -560,13 +559,12 @@ The docker-compose.yml automatically mounts your `~/.config/synology-mcp` direct
 **Restricted Mode (RESTRICTED_MODE):**
 - Default is `true` — the server exposes only browsing and monitoring tools (file listing/reading, download/container/health status, and similar read-only operations). Every modifying tool (file writes/deletes, user and container management, share creation, ...) is hidden from tool discovery *and* rejected before any request reaches the NAS, even if a client somehow calls it by name.
 - Set `RESTRICTED_MODE=false` in `.env`, or `"restricted_mode": false` under the `"server"` key in `settings.json`, only once you deliberately want the full tool set available.
-- While restricted, `synology_login`'s `base_url` is also pinned to a NAS already configured in `settings.json` or `SYNOLOGY_URL` — a client can't point your credentials at an arbitrary host. This check is skipped only when no NAS is configured yet (nothing to pin against on a fresh install).
 - Local user/group listing and permission-lookup tools are hidden too, even though they don't write anything — enumerating every account, its group memberships, and its per-share permissions is a different trust tier than file browsing or NAS health monitoring.
 - Because DSM's monitoring APIs (`SYNO.Core.*`, `SYNO.Storage.CGI.*`) generally require an administrator account, a non-admin account will see most monitoring tools fail even though they're read-only. If you want monitoring to work, use a **dedicated admin account created for this server** (not your personal one): enable 2FA with the device-token flow described below, and deny it any DSM application privilege the server doesn't need (Download Station, Container Manager, file-sharing protocols, etc.) wherever DSM's privilege controls allow it. With an admin account, restricted mode and your MCP client's own tool allowlist are the only barriers to writes — DSM per-share permissions can't make an administrator read-only.
 
 **Secret redaction:**
 - Session IDs, SynoTokens, device tokens and configured passwords are masked (`***REDACTED***`) in log output, tool results and error messages, including exception tracebacks, so a failing request can't leak them.
-- Any `password` or `device_id` you pass to a tool is masked for the duration of that call, even before a login has happened.
+- No tool takes a credential. If an application sends a `password` or `device_id` along anyway, it is masked for the duration of that call.
 - Values shorter than 4 characters are not masked (masking by substring would blank those characters out of everything the call prints), and a one-shot `otp_code` is not masked by value. Text such as a NAS's own error message could therefore still quote a very short credential.
 - Argument-validation errors never quote what you submitted — see **Tool results and errors** below.
 
@@ -582,53 +580,45 @@ The docker-compose.yml automatically mounts your `~/.config/synology-mcp` direct
 **Auto-Login (AUTO_LOGIN):**
 - Default is `true` for convenience with settings.json
 - Credentials are stored securely in `~/.config/synology-mcp/settings.json` with 0600 permissions
-- If you prefer manual login, set `AUTO_LOGIN=false` and use the `synology_login` tool
+- If you would rather sign in yourself each time, use [manual authentication](docs/MANUAL_AUTHENTICATION.md). `AUTO_LOGIN=false` turns signing in off altogether: no tool can do it
 - When DSM says a session has expired, the legacy server logs in again with the stored credentials. A request that only **reads** is then repeated once; a request that **changes** something (a rename, a delete or move, a new folder, creating, pausing or resuming a download) is never repeated automatically, whatever HTTP verb it uses. It fails with "the session has been renewed; run it again if it is still wanted", and the next call works. After a timeout or a lost connection while creating a download, it is unknown whether the NAS created it, so it is not created again: the error says to check the task list. (Manual authentication never renews a session by itself.)
 
 **2FA / OTP Accounts (optional):**
 
 > This section is about the **legacy mode**, where the server is handed a code or stores a trusted-device token. With [manual authentication](docs/MANUAL_AUTHENTICATION.md#turning-on-one-time-codes-otp) you type the code on the private page each time you sign in, and no device token is requested or kept.
 
-The MCP server supports DSM accounts with 2FA enabled. There are two ways to use it:
+The MCP server supports DSM accounts with 2FA enabled, with a persistent trusted-device token:
 
-1. **One-shot OTP via `synology_login` tool** (interactive):
-   ```json
-   { "base_url": "https://nas.lan:5001", "username": "alice", "password": "…", "otp_code": "123456" }
-   ```
-   DSM issues a device token on success, but this tool never returns, logs, or persists it (credential-handling policy) — there's no way to retrieve it from this call. Every future interactive login needs a fresh OTP code. For a token that's actually persisted to skip OTP, use the auto-login workflow below instead.
+Add `otp_code` (one-shot, **first login only**) and/or `device_id` (long-lived, ongoing) fields per-NAS in `settings.json`:
 
-2. **Persistent trusted-device token** (recommended for `AUTO_LOGIN=true`):
+```json
+{
+  "synology": {
+    "nas1": {
+      "host": "192.168.1.100", "port": 5001,
+      "username": "alice", "password": "…",
+      "otp_code": "123456",
+      "note": "primary — 2FA enabled"
+    }
+  }
+}
+```
 
-   Add `otp_code` (one-shot, **first login only**) and/or `device_id` (long-lived, ongoing) fields per-NAS in `settings.json`:
+**Workflow:**
+1. Set `otp_code` to a fresh 6-digit code from your authenticator and start the server.
+2. On the first successful auto-login, the server saves the device token straight into `settings.json` for you (no manual copy step — the token itself is never logged or printed, per the credential-handling policy) and logs a confirmation once it's done.
+3. `otp_code` is now redundant; you may delete it from `settings.json`.
+4. From now on, DSM treats this process as a trusted device — restarts, relogins after DSM error 119, and container-manager sessions all skip OTP.
 
-   ```json
-   {
-     "synology": {
-       "nas1": {
-         "host": "192.168.1.100", "port": 5001,
-         "username": "alice", "password": "…",
-         "otp_code": "123456",
-         "note": "primary — 2FA enabled"
-       }
-     }
-   }
-   ```
+When `device_id` is present, it takes precedence over `otp_code` (trusted-device path). Legacy `.env` users can set the one-shot `SYNOLOGY_OTP_CODE` env var; for persistent `device_id`, migrate to `settings.json` (long opaque token doesn't fit an env var cleanly).
 
-   **Workflow:**
-   1. Set `otp_code` to a fresh 6-digit code from your authenticator and start the server.
-   2. On the first successful auto-login, the server saves the device token straight into `settings.json` for you (no manual copy step — the token itself is never logged or printed, per the credential-handling policy) and logs a confirmation once it's done.
-   3. `otp_code` is now redundant; you may delete it from `settings.json`.
-   4. From now on, DSM treats this process as a trusted device — restarts, relogins after DSM error 119, and container-manager sessions all skip OTP.
-
-   When `device_id` is present, it takes precedence over `otp_code` (trusted-device path). Legacy `.env` users can set the one-shot `SYNOLOGY_OTP_CODE` env var; for persistent `device_id`, migrate to `settings.json` (long opaque token doesn't fit an env var cleanly).
-
-   **On Windows**, saving the device token also requires restricting `settings.json`'s permissions via `icacls` (see the Windows Installation section's "File permissions" note above) — if that fails, the token isn't saved at all (a warning is logged; nothing is left half-written) and you'll be prompted for `otp_code` again on the next start.
+**On Windows**, saving the device token also requires restricting `settings.json`'s permissions via `icacls` (see the Windows Installation section's "File permissions" note above) — if that fails, the token isn't saved at all (a warning is logged; nothing is left half-written) and you'll be prompted for `otp_code` again on the next start.
 
 ## Tool results and errors
 
 - **Success:** an ordinary result (`isError: false`).
 - **Failure:** a result with `isError: true` and a text message. This covers a failed login or logout, a DSM call that reports `success: false`, a missing session or path, a restricted-mode refusal, and any exception inside a tool. Clients and scripts should check `isError`, not the message text.
-- **Invalid arguments** (a missing field, a wrong type) are refused before any request reaches the NAS, with a message such as `Invalid arguments for synology_login: password must be of type 'string'`. The message names the field but never quotes the value you submitted.
+- **Invalid arguments** (a missing field, a wrong type) are refused before any request reaches the NAS, with a message such as `Invalid arguments for list_directory: path must be of type 'string'`. The message names the field but never quotes the value you submitted.
 - **Protocol errors:** an unknown tool name, or a malformed `tools/call` request, returns a standard JSON-RPC `-32602` error instead of a tool result.
 - **Health summary:** `synology_health_summary` reports `status: "partial"` when some checks failed and an error when all of them did; see its entry above.
 - **Timeouts:** see [Time limits](#time-limits).
