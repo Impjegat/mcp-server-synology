@@ -44,7 +44,7 @@ python -m pytest -m "real_nas and not slow"          # skip the searches
 | File | What it covers |
 |---|---|
 | `test_tool_calls.py` | How a tool call is reported: success versus `isError`, protocol errors, restricted-mode and invalid-argument refusals before any NAS request, and that no message, log line or result echoes a submitted credential |
-| `test_restricted_mode.py` | The tool registry, restricted-mode classification (and that discovery and dispatch agree), and the restricted `synology_login` check |
+| `test_restricted_mode.py` | The tool registry, restricted-mode classification (and that discovery and dispatch agree) |
 | `test_stdio_protocol.py` | End to end: starts the real server over stdio and speaks MCP to it, as Claude Desktop or Cursor would |
 | `test_redact.py` | Secret redaction, used on tool responses and the log filter |
 | `test_config.py` | `.env` and `settings.json` loading, HTTPS-only validation, `VERIFY_SSL`, restricted-mode parsing, file permissions |
@@ -56,7 +56,7 @@ python -m pytest -m "real_nas and not slow"          # skip the searches
 | `test_container_manager.py` | Container Manager module |
 | `test_nfs.py` | NFS and shared-folder management (partly `real_nas`; changing settings is `destructive`) |
 | `test_network_guard.py` | The socket guard in `conftest.py` that keeps offline tests off the network |
-| `test_manual_auth.py` | Manual-authentication mode of the server: no stored credential, `AUTHENTICATION_REQUIRED`, no `synology_login` |
+| `test_manual_auth.py` | Manual-authentication mode of the server: no stored credential, `AUTHENTICATION_REQUIRED`, no tool that signs in |
 | `test_broker_*.py`, `test_file_policy.py` | The broker: policy, sessions, folder allowlist, the HTTP server, the real process |
 | `test_login_*.py`, `test_private_*.py`, `test_owner_passkeys.py` | The private login: passkeys, the page, the short-lived worker, attempt limits |
 | `test_adapter_*.py` | The credential-free adapter: configuration, broker client, forwarding, the real process over stdio |

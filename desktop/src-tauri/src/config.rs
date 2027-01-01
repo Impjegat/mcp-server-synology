@@ -25,10 +25,10 @@ pub struct Config {
     pub poll_seconds: u64,
     /// End the broker when the app quits (only if this app started it).
     pub stop_broker_on_quit: bool,
-    /// The folder that holds the broker's code as a git checkout: what "Update Broker"
+    /// The folder that holds the broker's code as a git checkout: what an update
     /// brings to this app's version, as the broker's account.
     pub broker_checkout: String,
-    /// The broker's own Python (in its venv): "Update Broker" installs what the new
+    /// The broker's own Python (in its venv): an update installs what the new
     /// code's `requirements.txt` asks for with it, as the broker's account.
     pub broker_python: String,
 }

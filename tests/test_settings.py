@@ -28,6 +28,7 @@ from private_auth.settings import (
     describe_changes,
     digest_of,
     folders_of,
+    ticked_of,
 )
 from tests.broker_support import BASE_URLS, Broker, future_expiry
 
@@ -258,6 +259,100 @@ class TestFolders:
 
 def tools_of(document, name, nas="nas1"):
     return set(tools_with_folders(document["clients"][name], nas))
+
+
+def ticked(document, name, nas="nas1"):
+    return ticked_of(document["clients"][name], nas)
+
+
+class TestToolByTool:
+    """The tools that are not about files are ticked one by one."""
+
+    def tick(self, document, name, *tools, without=(), nas="nas1", **more):
+        wanted = (ticked(document, name, nas) | set(tools)) - set(without)
+        change = {"tools": {nas: sorted(wanted)}, **more}
+        return apply({"clients": {name: change}}, document)
+
+    def test_what_is_shown_and_sent_back_untouched_changes_nothing(self):
+        document = base_document()
+        assert self.tick(document, "alice") == document
+        assert self.tick(document, "bob") == document
+
+    def test_one_more_tool_is_given_on_that_device_only(self):
+        new = self.tick(base_document(), "bob", "synology_container_stop")
+        bob = new["clients"]["bob"]
+        assert bob["tools_by_nas"] == {
+            "nas1": ["list_shares", "synology_container_stop", "synology_status"]
+        }
+        assert ticked(new, "bob", "nas2") == {"synology_status", "synology_logout"}
+        assert new["restricted_mode"] is False
+        assert describe_changes(base_document(), new) == [
+            "bob on nas1: Container Manager, turned on: Stop a container",
+            "The broker leaves restricted mode (a client now has tools it hides)",
+        ]
+
+    def test_the_tools_of_files_stay_as_they_are(self):
+        document = apply({"clients": {"alice": DELETES}})
+        new = self.tick(document, "alice", without=["synology_ups"])
+        assert tools_of(new, "alice") == tools_of(document, "alice") - {"synology_ups"}
+        assert new["clients"]["alice"]["folders"] == document["clients"]["alice"]["folders"]
+
+    def test_taking_the_last_one_away_brings_restricted_mode_back(self):
+        document = self.tick(base_document(), "alice", "synology_container_stop")
+        new = self.tick(document, "alice", without=["synology_container_stop"])
+        assert "restricted_mode" not in new
+        assert tools_of(new, "alice") == DEFAULT_TOOLS
+
+    def test_signing_out_is_one_setting_for_all_devices(self):
+        new = self.tick(base_document(), "bob", without=["synology_logout"])
+        assert new["clients"]["bob"]["disconnect"] is False
+        assert new["clients"]["bob"]["tools"] == ["list_shares", "synology_status"]
+        assert describe_changes(base_document(), new) == [
+            "bob on nas1: Authentication, turned off: Sign out",
+            "bob on nas2: Authentication, turned off: Sign out",
+        ]
+        assert ticked(self.tick(new, "bob", "synology_logout"), "bob") == ticked(
+            base_document(), "bob"
+        )
+
+    def test_a_device_it_did_not_have_is_given_with_exactly_what_is_ticked(self):
+        document = base_document()
+        new = self.tick(document, "alice", "synology_ups", nas="nas2")
+        alice = new["clients"]["alice"]
+        assert alice["nas"] == ["nas1", "nas2"] and alice.get("disconnect", True) is True
+        assert ticked(new, "alice", "nas2") == {"synology_ups", "synology_logout"}
+        assert ticked(new, "alice") == ticked(document, "alice")
+        # Nothing ticked and no folder there gives it nothing.
+        assert self.tick(document, "alice", nas="nas2") == document
+
+    def test_folders_and_tools_go_together(self):
+        new = self.tick(base_document(), "alice", "ds_list_tasks", **WRITES)
+        assert tools_of(new, "alice") == DEFAULT_TOOLS | WRITE_TOOLS | {"ds_list_tasks"}
+
+    @pytest.mark.parametrize(
+        "given",
+        [
+            ["nope"],
+            ["create_file"],  # follows the folders
+            ["synology_login"],
+            [1],
+            "synology_ups",
+            None,
+            {"synology_ups": True},
+        ],
+    )
+    def test_anything_else_is_refused(self, given):
+        with pytest.raises(SettingsError):
+            apply({"clients": {"alice": {"tools": {"nas1": given}}}})
+        with pytest.raises(SettingsError):
+            apply({"clients": {"alice": {"tools": given}}})
+
+    def test_a_policy_that_still_lists_a_tool_that_is_gone_can_be_changed(self):
+        document = base_document()
+        document["clients"]["bob"]["tools"].append("synology_create_user")
+        new = self.tick(document, "bob", "synology_ups")
+        assert "synology_create_user" not in tools_of(new, "bob")
+        assert "synology_ups" in tools_of(new, "bob")
 
 
 class TestAccessPerFolder:
@@ -492,7 +587,13 @@ def service(broker, tmp_path):
     store = PolicyStore(path, known_nas=BASE_URLS, known_tools=set(registry._tool_registry))
     broker.restricted_calls = []
     broker.runtime._set_restricted_mode = broker.restricted_calls.append
-    service = SettingsService(store, broker.runtime, registry._is_tool_allowed, clock=broker.clock)
+    service = SettingsService(
+        store,
+        broker.runtime,
+        registry._is_tool_allowed,
+        levels=registry.tool_levels(),
+        clock=broker.clock,
+    )
     service.store = store
     return service
 

@@ -163,10 +163,9 @@ _ACCOUNT_ENUMERATION_TOOLS = frozenset(
 )
 
 # Session-management tools: always reachable regardless of restricted mode
-# (otherwise nothing else could ever be used). synology_login carries an
-# additional restriction of its own in restricted mode — see
-# SynologyMCPServer._restricted_login_error.
-_SESSION_TOOLS = frozenset({"synology_login", "synology_logout"})
+# (ending a session is never a risk). There is no tool that signs in: one would
+# need the NAS password, which must never pass through an AI application.
+_SESSION_TOOLS = frozenset({"synology_logout"})
 
 # Modifying tools whose effect is irreversible or destroys data outright,
 # for the MCP `destructiveHint` annotation (metadata for clients — not
@@ -359,7 +358,6 @@ class SynologyMCPServer:
         tool names that the live if/elif chain had gained since).
         """
         registry: Dict[str, Callable] = {
-            "synology_login": self._handle_login,
             "synology_logout": self._handle_logout,
             "synology_status": self._handle_status,
             "synology_list_nas": self._handle_list_nas,
@@ -399,7 +397,6 @@ class SynologyMCPServer:
             "synology_create_share": self._handle_create_share,
             "synology_list_users": lambda a: self._handle_usermgr_call(a, "list_users"),
             "synology_get_user": self._handle_usermgr_get_user,
-            "synology_create_user": self._handle_usermgr_create_user,
             "synology_set_user": self._handle_usermgr_set_user,
             "synology_delete_user": self._handle_usermgr_delete_user,
             "synology_list_groups": lambda a: self._handle_usermgr_call(a, "list_groups"),
@@ -413,12 +410,11 @@ class SynologyMCPServer:
             registry[f"synology_container_{suffix}"] = (
                 lambda arguments, _suffix=suffix: self._handle_container_call(arguments, _suffix)
             )
-        if config.auth_mode == "broker":
-            # No tool may take a NAS password or one-time code: it would put
-            # them in the model's context. Not registered means not listed
-            # and not callable (an unknown name is a protocol error).
-            del registry["synology_login"]
         return registry
+
+    def tool_levels(self) -> Dict[str, str]:
+        """Whether each tool reads, writes or deletes, for the private page."""
+        return tool_catalog.levels(self._tool_registry, _READ_ONLY_TOOLS, _DESTRUCTIVE_TOOLS)
 
     def _is_tool_allowed(self, name: str) -> bool:
         """Whether `name` may run under restricted mode (browsing and
@@ -444,7 +440,7 @@ class SynologyMCPServer:
         restricted mode's default set on trust-tier grounds). The tool's
         stable `name` is never touched."""
         read_only = tool.name in _READ_ONLY_TOOLS
-        title = tool_catalog.title_for(tool.name)
+        title = tool_catalog.full_title_for(tool.name)
         tool.annotations = types.ToolAnnotations(
             title=title,
             read_only_hint=read_only,
@@ -575,7 +571,9 @@ class SynologyMCPServer:
             return
         if config.auth_mode == "broker":
             raise AuthenticationRequired()
-        raise Exception(f"No active session for {base_url}. Please login first.")
+        raise Exception(
+            f"No active session for {base_url}. Check the sign-in details in settings.json and restart the server."
+        )
 
     def install_session(
         self,
@@ -832,7 +830,7 @@ class SynologyMCPServer:
             # read-only from discovery. See _is_tool_allowed.
             tools = [t for t in tools if self._is_tool_allowed(t.name)]
 
-        # Add login/logout tools only if not using auto-login or no credentials configured
+        # Add the logout tool only if not using auto-login or no credentials configured
         if not config.auto_login or not config.has_synology_credentials():
             tools.extend(self._session_tool_definitions())
 
@@ -842,74 +840,14 @@ class SynologyMCPServer:
         return tools
 
     def _session_tool_definitions(self) -> list[types.Tool]:
-        """The synology_login / synology_logout definitions. They are kept
-        apart from `_get_tool_definitions()` because discovery only lists them
-        when auto-login isn't in use, but they are always registered — so
-        argument validation (`_compile_input_validators`) needs their schemas
-        whether or not they are listed.
-
-        In broker mode only logout remains: no tool may take a password.
-        """
-        tools = self._all_session_tool_definitions()
-        if config.auth_mode == "broker":
-            tools = [t for t in tools if t.name != "synology_login"]
-        return tools
-
-    def _all_session_tool_definitions(self) -> list[types.Tool]:
+        """The synology_logout definition. It is kept apart from
+        `_get_tool_definitions()` because discovery only lists it when
+        auto-login isn't in use, but it is always registered, so argument
+        validation (`_compile_input_validators`) needs its schema whether or
+        not it is listed."""
         return [
             self._annotate_tool(t)
             for t in [
-                types.Tool(
-                    name="synology_login",
-                    description=(
-                        "Authenticate with Synology NAS and establish session.\n\n"
-                        "2FA/OTP accounts: pass `otp_code` on the first login only. "
-                        "DSM issues a device token on success, but this tool never "
-                        "returns or logs it (credential-handling policy) — there is "
-                        "no way to retrieve it from this call, so do not retry "
-                        "expecting one. To get a persistent trusted-device token, "
-                        "configure this NAS with `otp_code` in settings.json and "
-                        "enable auto-login instead; the server saves the token to "
-                        "settings.json itself on the first successful auto-login. If "
-                        "you already have a `device_id`, pass it instead of `otp_code` "
-                        "— DSM treats trusted devices as already authenticated."
-                    ),
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "base_url": {
-                                "type": "string",
-                                "description": "Synology NAS base URL (e.g., https://192.168.1.100:5001)",
-                            },
-                            "username": {
-                                "type": "string",
-                                "description": "Username for authentication",
-                            },
-                            "password": {
-                                "type": "string",
-                                "description": "Password for authentication",
-                            },
-                            "otp_code": {
-                                "type": "string",
-                                "description": (
-                                    "One-time 6-digit code from the user's authenticator. "
-                                    "Required only on the first 2FA login for a new device. "
-                                    "Ignored when `device_id` is also given."
-                                ),
-                            },
-                            "device_id": {
-                                "type": "string",
-                                "description": (
-                                    "Long-lived trusted-device token previously issued by DSM "
-                                    "(returned as `did` in a successful 2FA login). When "
-                                    "supplied, DSM skips the OTP step. Preferred over "
-                                    "`otp_code` for repeated logins."
-                                ),
-                            },
-                        },
-                        "required": ["base_url", "username", "password"],
-                    },
-                ),
                 types.Tool(
                     name="synology_logout",
                     description="Logout from Synology NAS session",
@@ -1263,104 +1201,6 @@ class SynologyMCPServer:
             return
         self.install_session(base_url, session_id, syno_token)
 
-    def _restricted_login_error(self, base_url: str) -> Optional[str]:
-        """In restricted mode, only allow login to a NAS already configured
-        in settings.json or the legacy single-NAS .env vars — otherwise the
-        model could point admin credentials at an arbitrary host of its
-        choosing. Returns an error message, or None if the login may
-        proceed.
-
-        When no NAS is configured yet (a fresh install using synology_login
-        directly rather than settings.json/.env), there is nothing to check
-        against, so login is left unrestricted — restricted mode's tool
-        classification still governs everything else.
-        """
-        if not config.restricted_mode:
-            return None
-        configured_urls = {cfg["base_url"] for cfg in config.nas_configs.values()}
-        if config.synology_url:
-            configured_urls.add(config.synology_url)
-        if not configured_urls:
-            return None
-        if base_url not in configured_urls:
-            return (
-                f"Restricted mode: '{base_url}' is not one of the NAS units already "
-                "configured in settings.json or SYNOLOGY_URL. Add it there first, or "
-                "set restricted_mode to false to allow logging in to an arbitrary host."
-            )
-        return None
-
-    async def _handle_login(self, arguments: dict) -> list[types.TextContent]:
-        """Handle Synology login."""
-        base_url = arguments["base_url"]
-        username = arguments["username"]
-        password = arguments["password"]
-        # Both 2FA fields are optional. When both are supplied, `device_id`
-        # wins (DSM won't ask for OTP on a trusted device). When neither is
-        # supplied, behavior matches pre-2FA support.
-        otp_code = arguments.get("otp_code")
-        device_id = arguments.get("device_id")
-
-        # Validate base_url format
-        if not self._validate_url(base_url):
-            raise ToolExecutionError(
-                f"Invalid base_url format: {base_url}\n"
-                "URL must start with https:// and include a hostname "
-                "(e.g., https://192.168.1.100:5001). Plain http:// is not "
-                "supported — enable HTTPS in DSM Control Panel > Security > "
-                "Certificate."
-            )
-
-        restriction_error = self._restricted_login_error(base_url)
-        if restriction_error:
-            raise ToolExecutionError(restriction_error)
-
-        # Create or get auth instance
-        if base_url not in self.auth_instances:
-            self.auth_instances[base_url] = SynologyAuth(
-                base_url, verify_ssl=config.verify_for(base_url)
-            )
-
-        auth = self.auth_instances[base_url]
-        auth.on_relogin = self._resync_session_after_relogin
-
-        # Perform login
-        result = auth.login(username, password, otp_code=otp_code, device_id=device_id)
-
-        # Store session if successful
-        if result.get("success"):
-            session_id = result["data"]["sid"]
-            self.sessions[base_url] = session_id
-            syno_token = result["data"].get("synotoken")
-            if syno_token:
-                self.syno_tokens[base_url] = syno_token
-            else:
-                self.syno_tokens.pop(base_url, None)
-
-            # Drop cached service instances so they pick up the new session/token
-            for inst_dict in self._service_instance_dicts():
-                inst_dict.pop(base_url, None)
-
-            # Curated status only — never echo the raw DSM response (it
-            # carries the session id, SynoToken, and device token) back to
-            # the MCP client or into logs.
-            status_fields = [
-                f"Successfully authenticated with {base_url}",
-                "Session established: yes",
-            ]
-            if syno_token:
-                status_fields.append("CSRF token issued: yes")
-            if result["data"].get("did"):
-                status_fields.append(
-                    "2FA device token issued: yes (see settings.json if configured to persist it)"
-                )
-            return [types.TextContent(type="text", text="\n".join(status_fields))]
-        else:
-            error_info = result.get("error", {})
-            error_code = error_info.get("code", "unknown")
-            error_message = error_info.get("message", "Unknown error")
-            raise ToolExecutionError(f"Authentication failed: {error_code} - {error_message}")
-
     async def _handle_logout(self, arguments: dict) -> list[types.TextContent]:
         """Handle Synology logout."""
         base_url = self._get_base_url(arguments)
@@ -1681,11 +1521,9 @@ class SynologyMCPServer:
         base_url = self._get_base_url(arguments)
         uri = arguments["uri"]
         destination = arguments.get("destination")
-        username = arguments.get("username")
-        password = arguments.get("password")
 
         downloadstation = self._get_downloadstation(base_url)
-        result = downloadstation.create_task(uri, destination, username, password)
+        result = downloadstation.create_task(uri, destination)
 
         return self._dsm_result(result, prefix="Create task result: ")
 
@@ -2001,26 +1839,12 @@ class SynologyMCPServer:
         result = usermgr.get_user(arguments["name"])
         return self._dsm_result(result)
 
-    async def _handle_usermgr_create_user(self, arguments: dict) -> list[types.TextContent]:
-        base_url = self._get_base_url(arguments)
-        usermgr = self._get_usermgr(base_url)
-        result = usermgr.create_user(
-            name=arguments["name"],
-            password=arguments["password"],
-            description=arguments.get("description", ""),
-            email=arguments.get("email", ""),
-            cannot_chg_passwd=arguments.get("cannot_chg_passwd", False),
-            passwd_never_expire=arguments.get("passwd_never_expire", True),
-        )
-        return self._dsm_result(result)
-
     async def _handle_usermgr_set_user(self, arguments: dict) -> list[types.TextContent]:
         base_url = self._get_base_url(arguments)
         usermgr = self._get_usermgr(base_url)
         result = usermgr.set_user(
             name=arguments["name"],
             new_name=arguments.get("new_name"),
-            password=arguments.get("password"),
             description=arguments.get("description"),
             email=arguments.get("email"),
             expired=arguments.get("expired"),
@@ -2710,14 +2534,6 @@ class SynologyMCPServer:
                             "type": "string",
                             "description": "Destination folder path (optional)",
                         },
-                        "username": {
-                            "type": "string",
-                            "description": "Username for protected downloads (optional)",
-                        },
-                        "password": {
-                            "type": "string",
-                            "description": "Password for protected downloads (optional)",
-                        },
                     },
                     "required": ["uri"],
                 },
@@ -3249,44 +3065,8 @@ class SynologyMCPServer:
                 },
             ),
             types.Tool(
-                name="synology_create_user",
-                description="Create a new local user on the Synology NAS",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "nas_name": {
-                            "type": "string",
-                            "description": "NAS name from synology_list_nas (e.g. 'DS923+'), or its key in settings.json",
-                        },
-                        "base_url": {
-                            "type": "string",
-                            "description": "Synology NAS base URL (alternative to nas_name)",
-                        },
-                        "name": {"type": "string", "description": "Username for the new account"},
-                        "password": {
-                            "type": "string",
-                            "description": "Password for the new account",
-                        },
-                        "description": {
-                            "type": "string",
-                            "description": "User description (optional)",
-                        },
-                        "email": {"type": "string", "description": "User email address (optional)"},
-                        "cannot_chg_passwd": {
-                            "type": "boolean",
-                            "description": "Prevent user from changing password (default: false)",
-                        },
-                        "passwd_never_expire": {
-                            "type": "boolean",
-                            "description": "Password never expires (default: true)",
-                        },
-                    },
-                    "required": ["name", "password"],
-                },
-            ),
-            types.Tool(
                 name="synology_set_user",
-                description="Modify an existing user (rename, change password, enable/disable)",
+                description="Modify an existing user (rename, change details, enable/disable)",
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -3300,7 +3080,6 @@ class SynologyMCPServer:
                         },
                         "name": {"type": "string", "description": "Target username to modify"},
                         "new_name": {"type": "string", "description": "Rename the user (optional)"},
-                        "password": {"type": "string", "description": "New password (optional)"},
                         "description": {
                             "type": "string",
                             "description": "New description (optional)",

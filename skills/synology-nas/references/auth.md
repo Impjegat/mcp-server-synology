@@ -5,14 +5,13 @@
 | | Manual authentication (recommended) | Legacy |
 |---|---|---|
 | Who signs in to the NAS | **The user**, privately, on a page you cannot open | The server, with a stored password |
-| `synology_login` | Does not exist. It is not in your tool list | Exists when auto-login is off or failed |
 | When there is no session | A tool answers `AUTHENTICATION_REQUIRED` | A tool answers a session error |
 
-You can tell from your tool list: **no `synology_login` means manual authentication.** The calls below work the same way in both.
+No tool signs in, in either mode. You can tell the mode from the error, and the calls below work the same way in both.
 
 ## The one rule: never ask for a NAS password or one-time code
 
-Whatever the mode, do not ask the user to type or paste their NAS password, one-time code, session id or device token into the chat, and do not put one into a tool call. In manual authentication there is nowhere to put one, and the point of that mode is that the secret never passes through you. If a user offers a password in the chat, tell them not to share it, and that signing in is done on the private page.
+Whatever the mode, do not ask the user to type or paste their NAS password, one-time code, session id or device token into the chat, and do not put one into a tool call. No tool has a place for one: the secret must never pass through you. If a user offers a password in the chat, tell them not to share it, and that signing in is done on the private page.
 
 ## Tools
 
@@ -20,7 +19,6 @@ Whatever the mode, do not ask the user to type or paste their NAS password, one-
 |------|--------------|
 | `synology_status` | Show which sessions are active across all configured NAS units |
 | `synology_list_nas` | List configured NAS units (name, URL, connection status) |
-| `synology_login` | **Legacy mode only.** Log in to a NAS. Absent with manual authentication |
 | `synology_logout` | End a session — almost never needed in normal use |
 
 `synology_status` and `synology_list_nas` work with nobody signed in. They are how you find out what is wrong.
@@ -47,18 +45,14 @@ The server logs in automatically at startup for every NAS configured in `~/.conf
 - **An expired session is renewed for you, but only a read is repeated.** If a read finds the session gone it is retried once with the renewed one. If a change (a rename, delete, move, a new folder or download, pause, resume) finds it gone, it is *not* repeated: the call fails with "the session has been renewed; run it again if it is still wanted". Nothing was changed, so asking again is your decision (and, for something the user did not just ask for, theirs), not an automatic retry.
 - **After a timeout creating a download**, it is unknown whether the NAS created it. The message says so. Do not create it again: list the tasks first and check.
 - **If a tool returns an auth error**: call `synology_status` to see what's wrong. The session may have timed out or the credentials may be invalid.
-- **If status confirms no active session**: then — and only then — `synology_login` is the tool for it. Its `password` is a secret the user would have to type into this conversation, which is exactly what you should avoid: prefer asking the user to fix the server's configuration (or to move to manual authentication) over asking for a password here.
-
-Don't preface a workflow with `synology_login`. It's noise 99% of the time and confuses users who expect the server to "just be connected."
+- **If status confirms no active session**: you cannot sign in. Ask the user to check the sign-in details in the server's `settings.json` and restart it, or to move to manual authentication.
 
 ## Multi-NAS targeting
 
 Every operational tool accepts:
 
 - `nas_name` — the name `synology_list_nas` gives (e.g., `"DS923+"`), or the key from settings.json (e.g., `"nas1"`). Preferred.
-- `base_url` — full HTTPS URL like `"https://192.168.1.100:5001"`. Fallback when the NAS isn't configured. Plain `http://` is rejected. With manual authentication, only a configured NAS is accepted.
-
-In restricted mode (the default), once any NAS is configured, `synology_login` (legacy) refuses a `base_url` that isn't one of the configured NAS units — so a one-off login to an unconfigured NAS needs `RESTRICTED_MODE=false`.
+- `base_url` — full HTTPS URL like `"https://192.168.1.100:5001"`. Fallback. Plain `http://` is rejected. With manual authentication, only a configured NAS is accepted.
 
 ### Picking a target
 
@@ -69,7 +63,7 @@ In restricted mode (the default), once any NAS is configured, `synology_login` (
 
 ### When to use base_url instead
 
-`base_url` is for one-off connections to a NAS that isn't in settings.json — e.g., the user is testing a new device or troubleshooting from a different network. For everything else, prefer `nas_name`: it's shorter and survives IP changes.
+Only when a call names the NAS by address, as `synology_logout` does. For everything else, prefer `nas_name`: it's shorter and survives IP changes.
 
 ## settings.json — what to know
 
@@ -92,7 +86,7 @@ The same file has a `"server"` block for the server's own options: `verify_ssl` 
 
 ## Gotchas
 
-- **Failures are errors**: a failed login or logout, or a call with no active session, comes back as a result with `isError: true`. An argument of the wrong type is refused with a message that names the field but never repeats the value, so a mistyped password is not echoed back.
+- **Failures are errors**: a failed login or logout, or a call with no active session, comes back as a result with `isError: true`. An argument of the wrong type is refused with a message that names the field but never repeats the value, so a mistyped value is not echoed back.
 - **Session expiry**: long-idle sessions end (the policy sets the limits in manual authentication; DSM can also invalidate them). In manual authentication, expiry looks exactly like never having signed in: `AUTHENTICATION_REQUIRED`, and the user signs in again. Don't loop on retry — diagnose with `synology_status` first.
 - **Two-factor accounts**: with manual authentication the user types the one-time code on the private page each time they sign in, and nothing is stored. (Legacy mode can instead hold a trusted-device token; do not try to retrieve or handle one.)
 - **Old `secrets.json` wording**: older builds of the MCP said "from secrets.json" in some tool descriptions, and a `synology_list_nas` message told users to create `~/.config/synology-mcp/secrets.json`. The actual file has always been `settings.json`; there is nothing to recreate.

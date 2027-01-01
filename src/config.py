@@ -5,6 +5,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -188,6 +189,8 @@ SETTINGS_JSON_EXAMPLE = """
 _IDENTITY_FIELDS = ("name", "model", "hostname")
 # The NAS's own Logout timer in minutes, as it said at the last sign-in.
 _TIMER_FIELD = "logout_minutes"
+_APPROVED_FIELD = "certificate_approved"
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class SynologyConfig:
@@ -574,6 +577,11 @@ class SynologyConfig:
             # Kept even if it is no fingerprint: every connection then fails, instead of
             # falling back to another check than the owner chose.
             extras["certificate_sha256"] = str(fingerprint)
+            # The day the owner approved it, for the page. One approved by an earlier
+            # version has none.
+            approved = nas_info.get(_APPROVED_FIELD)
+            if isinstance(approved, str) and _DAY.fullmatch(approved):
+                extras[_APPROVED_FIELD] = approved
         # The NAS account each client signed in with last. Names only, never a credential.
         accounts = nas_info.get("accounts")
         if isinstance(accounts, dict):
@@ -609,7 +617,7 @@ class SynologyConfig:
         not, nothing changed."""
         if self.auth_mode != AUTH_MODE_BROKER:
             raise ValueError("NAS units are changed this way in broker mode only")
-        allowed = {"host", "port", "username", "ca_file", "certificate_sha256"}
+        allowed = {"host", "port", "username", "ca_file", "certificate_sha256", _APPROVED_FIELD}
         allowed |= {*_IDENTITY_FIELDS, _TIMER_FIELD}
         if fields is not None and set(fields) - allowed:
             raise ValueError("a NAS entry has no such setting")

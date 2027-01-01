@@ -2,7 +2,7 @@ name: Desktop app
 
 # Tests the desktop app and builds synology-broker.exe on a Windows runner, so that
 # nothing has to be built on a personal computer. The exe is made only from a commit on
-# main, because that commit is compiled in: it is the version Update Broker fetches.
+# main, because that commit is compiled in: it is the version the app brings the broker to.
 # Download it from the run's Artifacts. No secrets are used.
 on:
   pull_request:

@@ -133,17 +133,17 @@ class TestCommand:
         """Every argument of every tool, filled with a marker: nothing that is a password,
         a code or a token by its name comes through."""
         server = mcp_server.SynologyMCPServer()
-        tools = [*server._get_tool_definitions(), *server._all_session_tool_definitions()]
+        tools = [*server._get_tool_definitions(), *server._session_tool_definitions()]
         hidden = set()
         for tool in tools:
             names = tool.input_schema.get("properties", {})
             text = command(tool.name, {name: f"MARK-{name}" for name in names})
             hidden |= {name for name in names if f"MARK-{name}" not in text}
         switches = {"cannot_chg_passwd", "passwd_never_expire"}  # only by their names
-        assert hidden - switches == {"password", "otp_code", "device_id", "content"}
+        assert hidden - switches == {"content"}
 
     def test_a_password_is_masked_wherever_else_it_was_put(self):
-        text = command("synology_create_user", {"password": "hunter22", "description": "hunter22"})
+        text = command("synology_set_user", {"password": "hunter22", "description": "hunter22"})
         assert "hunter22" not in text and "password (not shown)" in text
         nested = command("x", {"a": [{"userPassword": "hunter22"}], "b": "hunter22"})
         assert "hunter22" not in nested

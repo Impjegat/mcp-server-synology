@@ -13,7 +13,7 @@ const base = {
   account: 'BERNARD-PC\\synbroker', start_command: 'C:\\SynologyBroker\\start-broker.cmd',
   broker_url: 'https://localhost:8444', config_error: null,
   cert_untrusted: false, window_untrusted: false, can_trust: false,
-  outdated: false, can_update: false, update_pending: false,
+  outdated: false, can_update: false, update_notice: '', version: '0.5.0',
 };
 const status = (changes) => ({ ...base, ...changes });
 const running = (changes) => status({ phase: 'running', ...changes });
@@ -34,7 +34,6 @@ test('a stopped app shows the password box, the Start button and nothing else', 
   assert.equal(view.panel, 'start');
   assert.deepEqual(view.pill, { text: 'Stopped', kind: 'stopped' });
   assert.equal(view.passwordLabel, 'Windows password for the Synbroker account');
-  assert.equal(view.startLabel, 'Start Broker');
   assert.equal(view.canStart, true);
   assert.deepEqual(View.notices(status({}), ''), []);
 });
@@ -183,8 +182,24 @@ test('an older broker keeps its dashboard but not the pages it lacks, and offers
   assert.equal(View.notices(running({ outdated: true, can_update: false }), '')[0].action, null);
 });
 
-test('a pending update changes what the Start button says', () => {
-  assert.equal(View.view(status({ update_pending: true })).startLabel, 'Update and Start Broker');
+test('an update says so only while it is really being installed', () => {
+  const at = (stage) => View.view(status({ phase: 'starting', stage })).progressText;
+  assert.equal(at('updating'), 'Installing the new version, then starting');
+  assert.equal(at('launching'), '');
+  assert.equal(at('waiting'), '');
+});
+
+test('after an update that did not work the previous version runs, with all its pages', () => {
+  const text = 'The new version could not be downloaded, so the previous one is running.';
+  const s = running({ outdated: true, can_update: true, update_notice: text });
+  // One notice: what happened, not also that the broker is older.
+  assert.deepEqual(View.notices(s, '').map(({ id, kind, text: said }) => [id, kind, said]), [['update', 'warn', text]]);
+  assert.deepEqual(View.view(s, true).nav, { home: true, settings: true, log: true });
+});
+
+test('the version is shown as a sentence', () => {
+  assert.equal(View.view(status({})).version, 'Version 0.5.0');
+  assert.equal(View.view(null).version, '');
 });
 
 test('a broker started elsewhere cannot be stopped from here, and the app says why', () => {

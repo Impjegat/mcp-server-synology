@@ -27,6 +27,7 @@ from tests.test_private_app import (
     csrf,
     sign_in,
 )
+from tool_catalog import CATALOG
 
 CLIENTS = {
     "alice": {
@@ -85,7 +86,11 @@ class Rig:
         broker.runtime._set_restricted_mode = self.restricted.append
         self.settings = (
             SettingsService(
-                self.store, broker.runtime, registry._is_tool_allowed, clock=broker.clock
+                self.store,
+                broker.runtime,
+                registry._is_tool_allowed,
+                levels=registry.tool_levels(),
+                clock=broker.clock,
             )
             if with_settings
             else None
@@ -174,7 +179,7 @@ class TestPage:
         # Each device's card holds every client, with its folders on that device.
         assert page.count('data-client="alice"') == page.count('data-client="bob"') == 2
         clients = page.split("<h2>Clients on ")[1:]
-        assert len(clients) == 2 and "2 folders" in clients[0] and "2 folders" not in clients[1]
+        assert len(clients) == 2
         clients = "".join(clients)
         shown = re.findall(r'data-kind="path"[^>]* value="([^"]*)"', clients)
         # Each folder in a field of its own, and an empty one in each list's template.
@@ -187,10 +192,42 @@ class TestPage:
         assert " hidden" not in devices.split(">")[0] and " hidden" in security.split(">")[0]
         for heading in ("This app", "NAS sessions", "Passkeys"):
             assert f"<h2>{heading}</h2>" in security and heading not in devices
-        assert clients.count('<div class="list" data-nas="nas2">') == 2
-        assert 'data-kind="write"' in clients and " checked" not in clients
+        assert 'data-kind="write"' in clients
+        assert not re.search(r'data-kind="(write|delete)"[^>]* checked', clients)
         assert '<script src="/static/settings.js" defer></script>' in page
         assert "<title>Settings</title>" in page and 'name="csrf"' in page
+
+    @pytest.mark.asyncio
+    async def test_each_client_has_its_tools_by_category_and_level(self, rig):
+        async with rig.client() as http:
+            await sign_in(http)
+            page = (await http.get("/settings")).text
+        alice = page.split('data-client="alice"')[1].split("</details>")[0]
+        assert re.findall(r'data-category="(\w+)"', alice) == [
+            "connection",
+            "files",
+            "downloads",
+            "health",
+            "containers",
+            "sharing",
+            "accounts",
+        ]
+        shown = {
+            tool: (level, " checked" in rest, " disabled" in rest)
+            for tool, level, rest in re.findall(r'data-tool="(\w+)" data-of="(\w+)"([^>]*)>', alice)
+        }
+        assert set(shown) == set(CATALOG)
+        allowed = rig.broker.runtime.policy.clients["alice"].allowed_tools("nas1")
+        assert {tool for tool, (_, on, _) in shown.items() if on} == allowed
+        # Those of files follow the folders and cannot be ticked by themselves.
+        assert {tool for tool, (_, _, off) in shown.items() if off} == {
+            tool for tool, found in CATALOG.items() if found.category == "files"
+        }
+        assert shown["synology_container_stop"][0] == "write"
+        assert ">Stop a container</label>" in alice
+        # No tick where a category has no such tool.
+        nfs = alice.split('data-category="sharing"')[1].split('class="category"')[0]
+        assert re.findall(r'data-level="(\w+)"', nfs) == ["read", "write"]
 
     @pytest.mark.asyncio
     async def test_a_client_with_write_access_shows_it_ticked(self, rig):
@@ -289,7 +326,7 @@ class TestBegin:
         async with rig.client() as http:
             await sign_in(http)
             response = await begin(http, await csrf(http), {"session": {"owner_idle_minutes": 10}})
-        assert response.json() == {"ok": True, "changes": []}
+        assert response.json() == {"ok": True, "changes": [], "note": ""}
         assert rig.owner.begun == 0
 
     @pytest.mark.asyncio
@@ -500,7 +537,7 @@ class TestCommit:
                     token,
                     {"clients": {"alice": {"folders": {"nas1": [folder("/secret-folder")]}}}},
                 )
-        assert "You: Changed the clients' folders" in caplog.text
+        assert "You: Changed what the clients may do" in caplog.text
         assert "secret-folder" not in caplog.text
 
     @pytest.mark.asyncio
@@ -552,4 +589,4 @@ class TestNumberFields:
             kept = re.search(r'data-field="pending_minutes" value="([^"]+)"', page).group(1)
             times = {"absolute_hours": float(shown), "pending_minutes": float(kept)}
             begun = await begin(http, await csrf(http), {"nas_sessions": {"nas1": times}})
-        assert begun.json() == {"ok": True, "changes": []}
+        assert begun.json() == {"ok": True, "changes": [], "note": ""}

@@ -8,7 +8,6 @@ import pytest
 
 from broker.policy import (
     DEFAULT_TOOLS,
-    NEVER_TOOLS,
     PolicyError,
     PolicyTokenVerifier,
     generate_token,
@@ -91,7 +90,7 @@ class TestParsing:
             (_minimal(nas=[]), "at least one NAS"),
             (_minimal(nas=["elsewhere"]), "not a configured NAS"),
             (_minimal(tools=["no_such_tool"]), "not a known tool"),
-            (_minimal(tools=["synology_login"]), "may not be granted"),
+            (_minimal(tools=["synology_login"]), "is not a known tool"),
             (_minimal(folders={"nas2": ["/docs"]}), "not one of this client's NAS units"),
             (_minimal(folders={"nas1": ["/"]}), "share path"),
             (_minimal(folders={"nas1": ["docs"]}), "share path"),
@@ -437,8 +436,12 @@ class TestDefaultScope:
         assert not (DEFAULT_TOOLS & (known_tools - _READ_ONLY_TOOLS))
 
     def test_the_password_login_is_never_grantable(self):
-        assert "synology_login" in NEVER_TOOLS
         assert "synology_login" not in DEFAULT_TOOLS
+
+    def test_a_tool_that_no_longer_exists_does_not_stop_the_broker(self):
+        """A policy written before an update may still name it; it then gives nothing."""
+        policy = _parse(_minimal(tools=["list_shares", "synology_create_user"]), set(DEFAULT_TOOLS))
+        assert policy.clients["alice"].tools == {"list_shares"}
 
 
 class TestLoading:

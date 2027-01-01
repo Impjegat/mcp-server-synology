@@ -93,21 +93,20 @@ DEFAULT_TOOLS: FrozenSet[str] = frozenset(
     }
 )
 
-# Never a client's to call, whatever its entry lists: no tool may take a
-# password, and these two would let a client change what the broker holds.
-NEVER_TOOLS: FrozenSet[str] = frozenset({"synology_login"})
+# Tools that no longer exist but could be listed in a policy written for an earlier
+# version. They are ignored there, so that the broker still starts after an update.
+RETIRED_TOOLS: FrozenSet[str] = frozenset({"synology_create_user"})
 
 # What a folder's "write" and "delete" on the private page grant. File changes only: every
 # one of these goes through the same folder checks as reading, so it reaches only
 # the client's folders. Deleting is its own switch because it cannot be undone.
-# Containers, downloads, sharing and accounts are a different trust tier and are
-# never offered by the page; they can still be named in a client's `tools` by hand.
+# The tools of every other category are ticked one by one or by level on the same page.
 WRITE_TOOLS: FrozenSet[str] = frozenset(
     {"create_directory", "create_file", "move_file", "rename_file"}
 )
 DELETE_TOOLS: FrozenSet[str] = frozenset({"delete"})
 
-_DISCONNECT_TOOL = "synology_logout"
+DISCONNECT_TOOL = "synology_logout"
 
 _CLIENT_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -199,7 +198,7 @@ class ClientPolicy:
         """The tools this client may call, on `nas` or on any, including disconnect if
         allowed."""
         tools = self.tools if nas is None else self.tools_on(nas)
-        return tools | ({_DISCONNECT_TOOL} if self.disconnect else frozenset())
+        return tools | ({DISCONNECT_TOOL} if self.disconnect else frozenset())
 
     def __repr__(self) -> str:
         return f"ClientPolicy(name={self.name!r})"
@@ -276,7 +275,8 @@ def listed_tools(entry: Mapping[str, Any], nas: str) -> FrozenSet[str]:
     """The tools a client's entry in the policy file lists for one NAS: the ones for that
     NAS if it has any of its own (`tools_by_nas`), else `tools`, else the default."""
     by_nas = entry.get("tools_by_nas") or {}
-    return frozenset(by_nas[nas] if nas in by_nas else entry.get("tools", DEFAULT_TOOLS))
+    listed = by_nas[nas] if nas in by_nas else entry.get("tools", DEFAULT_TOOLS)
+    return frozenset(listed) - RETIRED_TOOLS
 
 
 def folder_access(entry: Mapping[str, Any], nas: str) -> Dict[str, FrozenSet[str]]:
@@ -337,12 +337,11 @@ def _check_folders(where: str, value: Any) -> None:
 
 
 def _tool_set(where: str, value: Any, known_tools: Set[str]) -> FrozenSet[str]:
-    tools = set(_string_list(where, value))
+    tools = set(_string_list(where, value)) - RETIRED_TOOLS
     for tool in tools:
         _expect(tool in known_tools, f"{where}: '{tool}' is not a known tool")
-        _expect(tool not in NEVER_TOOLS, f"{where}: '{tool}' may not be granted")
     # Disconnect has its own switch; it is not part of the tool list.
-    return frozenset(tools - {_DISCONNECT_TOOL})
+    return frozenset(tools - {DISCONNECT_TOOL})
 
 
 def _expiry_example(now: float) -> str:
@@ -526,7 +525,7 @@ def parse_policy(
         access = {alias: folder_access(entry, alias) for alias in folders_data}
         # Disconnect has its own switch; it is not part of the tool list.
         tools_by_nas = {
-            alias: tools_with_folders(entry, alias) - {_DISCONNECT_TOOL} for alias in nas
+            alias: tools_with_folders(entry, alias) - {DISCONNECT_TOOL} for alias in nas
         }
 
         disconnect = entry.get("disconnect", True)

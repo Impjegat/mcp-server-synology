@@ -95,7 +95,11 @@ class World:
         self.probed = []
         self.answer = Probe("trusted")
         self.settings = SettingsService(
-            self.store, self.runtime, registry._is_tool_allowed, clock=self.broker.clock
+            self.store,
+            self.runtime,
+            registry._is_tool_allowed,
+            levels=registry.tool_levels(),
+            clock=self.broker.clock,
         )
         self.service = DeviceService(
             self.config,
@@ -406,6 +410,39 @@ class TestChanging:
         assert PRINT in world.do(action="certificate", nas="nas1")[1]
         assert world.on_disk()["nas1"]["certificate_sha256"] == PRINT
 
+    def test_checking_one_that_is_in_order_says_when_it_was_approved(self, world):
+        def note():
+            prepared = world.service.prepare({"action": "certificate", "nas": "nas1"})
+            assert prepared.digest == "" and prepared.changes == []
+            return prepared.note
+
+        assert note() == "Certificate trusted"  # by an authority, so nothing was approved
+        world.answer = Probe("untrusted", PRINT)
+        world.do(action="certificate", nas="nas1")
+        today = datetime.date.today()
+        assert world.on_disk()["nas1"]["certificate_approved"] == today.isoformat()
+        world.answer = Probe("trusted", self_signed=True)
+        day = f"{today.day} {today:%B %Y}"
+        assert note() == f"Self-signed certificate, approved {day}"
+        world.answer = Probe("trusted")
+        assert note() == f"Certificate, approved {day}"
+        # Approved by an earlier version, which did not keep the day.
+        entry = {"certificate_sha256": PRINT, "certificate_approved": None}
+        assert world.config.change_nas(
+            "nas1", {**entry, "host": "nas1.example.test", "port": 5001}, new=False
+        )
+        world.answer = Probe("trusted", self_signed=True)
+        assert note() == "Self-signed certificate, approved"
+
+    def test_the_day_goes_with_the_certificate(self, world):
+        world.answer = Probe("untrusted", PRINT)
+        world.do(action="certificate", nas="nas1")
+        world.do(**{**self.EDIT, "name": "Office"})
+        assert "certificate_approved" in world.on_disk()["nas1"]
+        world.answer = Probe("trusted")
+        world.do(**{**self.EDIT, "host": "10.0.0.9", "name": "Office"})
+        assert "certificate_approved" not in world.on_disk()["nas1"]
+
     def test_the_file_before_the_change_is_kept(self, world):
         before = world.settings_file.read_text()
         world.do(**NEW)
@@ -519,6 +556,15 @@ class TestOneSaveForADevice:
         assert not policy["bob"].folders.get("nas1")
         assert world.probed == []  # the address is the same
 
+    def test_folders_and_tools_together(self, world):
+        tools = {"alice": ["synology_status", "synology_logout"]}
+        changes = world.do(**self.EDIT, name="DS923+", clients={"alice": []}, tools=tools)
+        assert "alice on DS923+: /docs removed" in changes
+        assert any("Container Manager, turned off" in line for line in changes)
+        alice = world.runtime.policy.clients["alice"]
+        assert alice.allowed_tools("nas1") - DEFAULT_TOOLS == {"synology_logout"}
+        assert "synology_ups" not in alice.allowed_tools("nas1")
+
     def test_only_folders_leave_the_device_file_alone(self, world):
         before = world.settings_file.read_bytes()
         world.broker.sign_in("alice", "nas1")
@@ -571,7 +617,7 @@ class TestOneSaveForADevice:
         request = {**self.EDIT, "name": "Office", "clients": {"alice": []}}
         digest = world.service.prepare(request).digest
         monkeypatch.setattr(world.config, "_atomic_write_settings", lambda data: False)
-        with pytest.raises(SettingsError, match="The folders were saved, but not the name"):
+        with pytest.raises(SettingsError, match="may do was saved, but not the name"):
             world.service.commit(digest)
         assert not world.runtime.policy.clients["alice"].folders.get("nas1")
 
@@ -793,7 +839,8 @@ class TestTheRealProbe:
         assert found.status == "untrusted"
         assert found.fingerprint.replace(":", "") == made.fingerprint(hashes.SHA256()).hex().upper()
         assert "issued for" in found.about and "expired" not in found.about
-        assert probe("127.0.0.1", port, pin_for(found.fingerprint)).status == "trusted"
+        again = probe("127.0.0.1", port, pin_for(found.fingerprint))
+        assert again.status == "trusted" and again.self_signed is True
 
     def test_an_expired_one_can_too_and_says_so(self, https, real_requests):
         port, _ = https(x509.DNSName("synology"), days=-1)

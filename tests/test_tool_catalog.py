@@ -19,9 +19,16 @@ from mcp.client import Client
 
 import tool_catalog
 from adapter.server import looks_like_credential
-from broker.policy import DEFAULT_TOOLS, NEVER_TOOLS, parse_policy
+from broker.policy import DEFAULT_TOOLS, parse_policy
 from tests.broker_support import future_expiry
-from tool_catalog import CATALOG, CATEGORIES, NO_SIGN_IN_NEEDED, render_current, render_markdown
+from tool_catalog import (
+    CATALOG,
+    CATEGORIES,
+    NO_SIGN_IN_NEEDED,
+    full_title_for,
+    render_current,
+    render_markdown,
+)
 
 DOC = Path(__file__).resolve().parent.parent / "docs" / "TOOL_CATALOG.md"
 BASE_URL = "https://nas.example.test:5001"
@@ -38,7 +45,7 @@ def _server(**kwargs):
 
 
 def _definitions(server):
-    return [*server._get_tool_definitions(), *server._all_session_tool_definitions()]
+    return [*server._get_tool_definitions(), *server._session_tool_definitions()]
 
 
 def _names(server):
@@ -94,7 +101,6 @@ class TestTheCatalogDescribesTheRegistry:
     def test_in_broker_mode_the_catalog_still_covers_what_is_registered(self, broker_mode):
         server = _server()
         assert set(server._tool_registry) <= set(CATALOG)
-        assert "synology_login" not in server._tool_registry and "synology_login" in CATALOG
 
     def test_every_entry_has_a_valid_category_a_sentence_and_a_distinct_title(self):
         categories = {key for key, _ in CATEGORIES}
@@ -115,6 +121,25 @@ class TestTheCatalogDescribesTheRegistry:
         assert CATALOG["list_shares"].title == "Browse shared folders"
         assert CATALOG["search_files"].title == "Search files"
 
+    def test_the_categories_have_the_names_the_readme_uses(self):
+        readme = (DOC.parent.parent / "README.md").read_text(encoding="utf-8")
+        for _, name in CATEGORIES:
+            assert f"| **{name}** |" in readme, name
+
+    def test_no_tool_takes_a_password_or_makes_one_up(self, legacy_mode):
+        server = _server()
+        assert not {"synology_login", "synology_create_user"} & set(server._tool_registry)
+        for tool in [*server._get_tool_definitions(), *server._session_tool_definitions()]:
+            taken = tool.input_schema.get("properties", {})
+            assert not [name for name in taken if looks_like_credential(name)], tool.name
+
+    def test_every_tool_reads_writes_or_deletes(self, legacy_mode):
+        levels = _server().tool_levels()
+        assert set(levels) == set(CATALOG) and len(levels) == 77
+        assert levels["get_file_content"] == "read"
+        assert levels["create_file"] == levels["synology_logout"] == "write"
+        assert levels["delete"] == levels["synology_container_delete"] == "delete"
+
 
 # ------------------------------------------------------------ what is served
 
@@ -124,7 +149,7 @@ class TestTitlesAreServed:
         server = _server()
         for tool in [*server._get_tool_definitions(), *server._session_tool_definitions()]:
             assert tool.name in CATALOG
-            assert tool.title == CATALOG[tool.name].title
+            assert tool.title == full_title_for(tool.name)
             assert tool.annotations.title == tool.title
 
     @pytest.mark.asyncio
@@ -134,7 +159,7 @@ class TestTitlesAreServed:
             tools = (await client.list_tools()).tools
         assert tools and {tool.name for tool in tools} <= set(CATALOG)
         for tool in tools:
-            assert tool.title == CATALOG[tool.name].title, tool.name
+            assert tool.title == full_title_for(tool.name), tool.name
             wire = tool.model_dump(by_alias=True, exclude_none=True)
             assert wire["title"] == tool.title and wire["name"] == tool.name
 
@@ -263,7 +288,7 @@ class TestExamples:
     def _on_by_default(server):
         names = set(DEFAULT_TOOLS)
         names |= {name for name in CATALOG if server._is_tool_allowed(name)}
-        return names - NEVER_TOOLS
+        return names
 
     def test_every_tool_that_is_on_by_default_has_a_safe_example(self, legacy_mode):
         server = _server()
@@ -348,7 +373,7 @@ class TestTheDocumentIsCurrentAndTrue:
         # what a default installation offers, from the server's own decision
         offered = {tool.name for tool in await server._list_tools()}
         said_offered = {n for n, row in rows.items() if row[3] in ("Yes", "Restricted mode only")}
-        assert said_offered - {"synology_login"} == offered
+        assert said_offered == offered
 
         # what a broker client with no `tools` entry is granted, from the policy parser
         policy = parse_policy(
@@ -358,12 +383,11 @@ class TestTheDocumentIsCurrentAndTrue:
                 }
             },
             known_nas={"nas1"},
-            known_tools=set(CATALOG) - NEVER_TOOLS,
+            known_tools=set(CATALOG),
         )
         granted = policy.clients["c"].allowed_tools()
         said_granted = {n for n, row in rows.items() if row[3] == "Yes"}
         assert said_granted == granted
-        assert {n for n, row in rows.items() if row[3] == "Legacy mode only"} == NEVER_TOOLS
 
     def test_the_brokers_default_grant_is_all_inside_restricted_mode(self, broker_mode):
         server = _server()
@@ -402,15 +426,8 @@ class TestTheDocumentIsCurrentAndTrue:
 
     def test_a_tool_that_is_off_by_default_has_no_example_in_the_document(self, legacy_mode):
         text = DOC.read_text(encoding="utf-8")
-        for name in ("delete", "synology_create_user", "ds_create_task", "synology_login"):
+        for name in ("delete", "synology_set_user", "ds_create_task"):
             assert f"- `{name}`:" not in text, name
-
-    def test_it_says_where_the_adapter_cannot_help(self):
-        text = DOC.read_text(encoding="utf-8")
-        create_user = next(line for line in text.splitlines() if "`synology_create_user`" in line)
-        assert "Cannot be used through the adapter" in create_user
-        set_user = next(line for line in text.splitlines() if "`synology_set_user`" in line)
-        assert "leave out" in set_user
 
     def test_it_says_nothing_that_looks_like_a_secret(self):
         text = DOC.read_text(encoding="utf-8")
@@ -428,7 +445,6 @@ class TestRenderingRefusesADrift:
             "account_enumeration": set(),
             "session_tools": set(),
             "broker_default": set(),
-            "never_granted": set(),
         }
 
     def test_a_registered_tool_without_an_entry_is_an_error(self):

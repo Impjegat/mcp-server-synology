@@ -355,70 +355,6 @@ async def test_a_complete_health_summary_says_so(unrestricted):
 
 
 @pytest.mark.asyncio
-async def test_a_failed_login_is_an_error_result(unrestricted):
-    auth = MagicMock()
-    auth.login.return_value = {"success": False, "error": {"code": 400, "message": "bad login"}}
-    server = _server()
-
-    with patch("mcp_server.SynologyAuth", return_value=auth):
-        result = await server._call_tool(
-            "synology_login", {"base_url": BASE_URL, "username": "u", "password": "p"}
-        )
-
-    assert result.is_error is True
-    assert _text(result) == "Authentication failed: 400 - bad login"
-
-
-@pytest.mark.asyncio
-async def test_a_successful_login_is_not_an_error(unrestricted):
-    auth = MagicMock()
-    auth.login.return_value = {"success": True, "data": {"sid": "sid_xyz"}}
-    server = _server()
-
-    with patch("mcp_server.SynologyAuth", return_value=auth):
-        result = await server._call_tool(
-            "synology_login", {"base_url": BASE_URL, "username": "u", "password": "p"}
-        )
-
-    assert result.is_error is False
-    assert "Successfully authenticated" in _text(result)
-
-
-@pytest.mark.asyncio
-async def test_a_login_with_a_malformed_url_is_an_error_result(unrestricted):
-    server = _server()
-
-    result = await server._call_tool(
-        "synology_login",
-        {"base_url": "http://nas.example.test:5000", "username": "u", "password": "p"},
-    )
-
-    assert result.is_error is True
-    assert "Invalid base_url format" in _text(result)
-
-
-@pytest.mark.asyncio
-async def test_a_restricted_login_to_an_unconfigured_nas_is_an_error_result(restricted):
-    restricted.nas_configs = {"nas1": {"base_url": BASE_URL}}
-    restricted.synology_url = None
-    server = _server()
-
-    with patch("mcp_server.SynologyAuth") as auth_class:
-        result = await server._call_tool(
-            "synology_login",
-            {
-                "base_url": "https://attacker.example:5001",
-                "username": "u",
-                "password": "a-realistic-passphrase",
-            },
-        )
-
-    assert result.is_error is True
-    assert "attacker.example" in _text(result)
-    auth_class.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_logout_without_a_session_is_an_error_result(unrestricted):
     result = await _server()._call_tool("synology_logout", {"base_url": BASE_URL})
 
@@ -493,27 +429,6 @@ async def test_a_validation_message_does_not_quote_the_submitted_value(unrestric
     assert _text(result) == "Invalid arguments for list_directory: path must be of type 'string'"
     assert NEW_SECRET not in caplog.text
     handler.assert_not_awaited()
-
-
-@pytest.mark.parametrize("field", ["password", "device_id", "otp_code"])
-@pytest.mark.asyncio
-async def test_a_mistyped_login_credential_is_never_echoed(unrestricted, no_network, caplog, field):
-    """The P1 finding: a credential submitted with the wrong type fails
-    validation before any login, so it is in no inventory of known secrets.
-    Neither the client's result nor the DEBUG log may carry it."""
-    caplog.set_level(logging.DEBUG)
-    arguments = {"base_url": BASE_URL, "username": "admin", "password": "pw"}
-    arguments[field] = [NEW_SECRET]
-    server = _server()
-
-    result = await server._call_tool("synology_login", arguments)
-
-    assert result.is_error is True
-    assert (
-        _text(result) == f"Invalid arguments for synology_login: {field} must be of type 'string'"
-    )
-    assert NEW_SECRET not in _text(result)
-    assert NEW_SECRET not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -670,19 +585,19 @@ async def test_a_rejected_enum_value_is_not_quoted(unrestricted, no_network):
     assert "privilege must be one of: 'readonly', 'readwrite'" in _text(result)
 
 
+# No tool takes a credential, but an application may still send one along. What is in an
+# argument named like one is masked in everything that this call returns or logs.
+
+
 @pytest.mark.asyncio
 async def test_a_credential_in_this_call_is_redacted_from_a_later_failure(unrestricted, caplog):
-    """A well-typed login reaches the handler, and whatever it raises may
-    quote the password. The redactor has never seen this password — it is
-    not configured and no session exists — only this call's registration."""
     caplog.set_level(logging.DEBUG)
     server = _server()
-    with patch("mcp_server.SynologyAuth") as auth_class:
-        auth_class.return_value.login.side_effect = RuntimeError(f"boom, sent {NEW_SECRET}")
+    _stub(server, "synology_logout", error=RuntimeError(f"boom, sent {NEW_SECRET}"))
 
-        result = await server._call_tool(
-            "synology_login", {"base_url": BASE_URL, "username": "admin", "password": NEW_SECRET}
-        )
+    result = await server._call_tool(
+        "synology_logout", {"base_url": BASE_URL, "password": NEW_SECRET}
+    )
 
     assert result.is_error is True
     assert "boom" in _text(result)
@@ -693,16 +608,10 @@ async def test_a_credential_in_this_call_is_redacted_from_a_later_failure(unrest
 @pytest.mark.asyncio
 async def test_a_credential_in_this_call_is_redacted_from_a_successful_result(unrestricted):
     server = _server()
-    _stub(server, "synology_login", [types.TextContent(type="text", text=f"otp {NEW_SECRET} ok")])
+    _stub(server, "synology_logout", [types.TextContent(type="text", text=f"id {NEW_SECRET} ok")])
 
     result = await server._call_tool(
-        "synology_login",
-        {
-            "base_url": BASE_URL,
-            "username": "u",
-            "password": "pw-1234-abcd",
-            "device_id": NEW_SECRET,
-        },
+        "synology_logout", {"base_url": BASE_URL, "device_id": NEW_SECRET}
     )
 
     assert result.is_error is False
@@ -714,11 +623,9 @@ async def test_request_secrets_are_forgotten_when_the_call_ends(unrestricted):
     from auth import iter_all_secrets
 
     server = _server()
-    _stub(server, "synology_login")
+    _stub(server, "synology_logout")
 
-    await server._call_tool(
-        "synology_login", {"base_url": BASE_URL, "username": "u", "password": NEW_SECRET}
-    )
+    await server._call_tool("synology_logout", {"base_url": BASE_URL, "password": NEW_SECRET})
 
     assert NEW_SECRET not in list(iter_all_secrets())
 
@@ -742,13 +649,10 @@ async def test_concurrent_calls_do_not_share_request_secrets(unrestricted):
 
         return handler
 
-    server._tool_registry["synology_login"] = await handler_for("PASSWORD-A", "PASSWORD-B")
+    server._tool_registry["synology_status"] = await handler_for("PASSWORD-A", "PASSWORD-B")
     server._tool_registry["synology_logout"] = await handler_for("PASSWORD-B", "PASSWORD-A")
-    # synology_logout takes no password; carry B's in a credential-named field
     first, second = await asyncio.gather(
-        server._call_tool(
-            "synology_login", {"base_url": BASE_URL, "username": "u", "password": "PASSWORD-A"}
-        ),
+        server._call_tool("synology_status", {"password": "PASSWORD-A"}),
         server._call_tool("synology_logout", {"base_url": BASE_URL, "password": "PASSWORD-B"}),
     )
 
@@ -770,20 +674,14 @@ def test_a_very_short_credential_is_not_registered():
 
 @pytest.mark.asyncio
 async def test_a_short_password_does_not_corrupt_the_output_of_the_call(restricted):
-    """The restricted-login refusal quotes the URL; a one-character password
-    must not turn every "p" in it into a mask."""
-    restricted.nas_configs = {"nas1": {"base_url": "https://configured.example:5001"}}
-    restricted.synology_url = None
+    """A one-character password must not turn every "p" of an address into a mask."""
     server = _server()
+    _stub(server, "synology_logout", error=RuntimeError("https://other.example:5001 refused"))
 
-    with patch("mcp_server.SynologyAuth"):
-        result = await server._call_tool(
-            "synology_login",
-            {"base_url": "https://attacker.example:5001", "username": "u", "password": "p"},
-        )
+    result = await server._call_tool("synology_logout", {"base_url": BASE_URL, "password": "p"})
 
     assert result.is_error is True
-    assert "https://attacker.example:5001" in _text(result)
+    assert "https://other.example:5001" in _text(result)
 
 
 def test_credential_strings_are_found_at_any_depth():
@@ -811,18 +709,18 @@ def test_credential_strings_are_found_at_any_depth():
 
 
 @pytest.mark.asyncio
-async def test_login_arguments_are_validated_even_when_login_is_not_listed(unrestricted):
-    """With auto-login the login tool is not in discovery, but it is still
+async def test_logout_arguments_are_validated_even_when_logout_is_not_listed(unrestricted):
+    """With auto-login the logout tool is not in discovery, but it is still
     callable — and still validated."""
     unrestricted.auto_login = True
     unrestricted.has_synology_credentials.return_value = True
     server = _server()
-    assert "synology_login" not in {t.name for t in await server._list_tools()}
+    assert "synology_logout" not in {t.name for t in await server._list_tools()}
 
-    result = await server._call_tool("synology_login", {"base_url": BASE_URL})
+    result = await server._call_tool("synology_logout", {})
 
     assert result.is_error is True
-    assert "'username' is a required property" in _text(result)
+    assert "'base_url' is a required property" in _text(result)
 
 
 # ---------------------------------------------------------------------------
@@ -965,7 +863,7 @@ def test_every_registered_tool_has_a_compiled_input_validator():
     server = _server()
 
     assert set(server._tool_registry) <= set(server._input_validators)
-    assert {"synology_login", "synology_logout"} <= set(server._input_validators)
+    assert "synology_logout" in server._input_validators
 
 
 def test_a_registered_tool_without_a_definition_fails_at_startup():
@@ -992,13 +890,13 @@ async def test_new_credentials_are_masked_after_service_json_serialization(
             {"success": success, "error": {"message": f"Received {arguments['password']}"}}
         )
 
-    server._tool_registry["synology_login"] = handler
+    server._tool_registry["synology_logout"] = handler
     log_filter = RedactingFilter(iter_all_secrets)
     caplog.handler.addFilter(log_filter)
     caplog.set_level(logging.WARNING)
     try:
         result = await server._call_tool(
-            "synology_login", {"base_url": BASE_URL, "username": "dummy", "password": secret}
+            "synology_logout", {"base_url": BASE_URL, "password": secret}
         )
     finally:
         caplog.handler.removeFilter(log_filter)

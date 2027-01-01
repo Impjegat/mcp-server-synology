@@ -119,8 +119,8 @@ class TestThroughTheAdapter:
         assert "list_shares" in tools and "synology_login" not in tools
         # the broker's titles and notes reach the application through the adapter
         by_name = {t.name: t for t in listing}
-        assert by_name["list_shares"].title == "Browse shared folders"
-        assert by_name["synology_health_summary"].title == "NAS health summary"
+        assert by_name["list_shares"].title == "File System Operations: Browse shared folders"
+        assert by_name["synology_health_summary"].title == "Health Monitoring: NAS health summary"
         assert by_name["list_shares"].annotations.read_only_hint is True
         assert "never ask for, or accept, a NAS password" in by_name["synology_status"].description
         assert all(t.title for t in listing)

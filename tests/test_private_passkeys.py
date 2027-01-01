@@ -647,3 +647,5 @@ ROUTES_AT_LEVEL[12] = ROUTES_AT_LEVEL[11]
 ROUTES_AT_LEVEL[13] = ROUTES_AT_LEVEL[12]
 # Level 14: a card for each NAS with its session times in Settings.
 ROUTES_AT_LEVEL[14] = ROUTES_AT_LEVEL[13]
+# Level 15: what each client may do per category of tools, and tool by tool.
+ROUTES_AT_LEVEL[15] = ROUTES_AT_LEVEL[14]

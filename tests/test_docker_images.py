@@ -303,7 +303,10 @@ class TestARunningBrokerContainer:
             listing = (await session.list_tools()).tools
             shares = await session.call_tool("list_shares", {"nas_name": "default"})
         titles = {t.name: t.title for t in listing}
-        assert titles["list_shares"] == "Browse shared folders" and "synology_login" not in titles
+        assert (
+            titles["list_shares"] == "File System Operations: Browse shared folders"
+            and "synology_login" not in titles
+        )
         assert shares.is_error is True and shares.content[0].text.startswith(
             "AUTHENTICATION_REQUIRED"
         )

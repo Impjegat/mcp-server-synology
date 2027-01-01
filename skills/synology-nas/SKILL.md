@@ -12,7 +12,7 @@ This skill teaches you how to use the `mcp-server-synology` MCP effectively. The
 Three things shape almost every interaction:
 
 1. **Targeting** — most setups have one NAS and you can omit the target argument. Multi-NAS setups require a `nas_name` (or `base_url`) on every tool call. Don't guess; discover first.
-2. **State** — auth is session-based and is **never yours to supply**. Check status first. If the NAS is not signed in, the *user* signs in: with manual authentication (no `synology_login` in your tool list) on a private page you cannot open; in the older legacy mode the server usually does it itself. Never ask the user for their NAS password or one-time code.
+2. **State** — auth is session-based and is **never yours to supply**. Check status first. If the NAS is not signed in, the *user* signs in: with manual authentication on a private page you cannot open; in the older legacy mode the server usually does it itself. Never ask the user for their NAS password or one-time code.
 3. **Aggregation** — several individual tools have a *_summary equivalent. When the user wants a "checkup" or "overview," reach for the aggregate. When they want a specific number, use the targeted tool.
 
 Once those three are settled, the rest is picking the right domain.
@@ -22,7 +22,6 @@ Once those three are settled, the rest is picking the right domain.
 The server ships in **restricted mode**: only browsing and monitoring tools are offered. File reads, health, and listing/inspection of downloads, containers and NFS shares work; every tool that *changes* something (creating, deleting, moving or renaming files, Download Station tasks, container/project/image/network changes, creating shares, NFS changes) is missing from the tool list, and so are **all** the user/group tools. Calling a hidden tool by name is refused with an error that says the server is in restricted mode.
 
 - Look at the tools you actually have before planning a write. If the one you need isn't there, or a call is refused for restricted mode, **tell the user** the server is read-only and that enabling changes means setting `RESTRICTED_MODE=false` (or `"restricted_mode": false` under `"server"` in settings.json) and restarting it. Don't retry, don't look for a workaround with another tool, and don't change the setting yourself.
-- While restricted, `synology_login` (legacy mode) only accepts a `base_url` for a NAS that is already configured.
 - A call refused with `AUTHORIZATION_DENIED` is the broker's policy saying no to that tool, NAS or folder for this application. Report it; do not look for a workaround.
 - Each reference below says which of its tools survive restricted mode.
 
@@ -92,7 +91,7 @@ Tools that accept `offset`/`limit` (e.g. `ds_list_tasks`, `search_files`) defaul
 
 ### Sign-in is the user's job, not yours
 
-Expect operational tools to "just work" once the user has signed in; don't call `synology_login` first (with manual authentication it doesn't exist). If a tool answers `AUTHENTICATION_REQUIRED`, the NAS has no session: tell the user once, in plain words, to sign in on their private sign-in page, wait for them to say they have, then repeat the call. Don't retry in a loop, and **never ask for, accept or repeat a NAS password or one-time code in the chat**. If they paste one, tell them not to share it. See [references/auth.md](references/auth.md).
+Expect operational tools to "just work" once the user has signed in; no tool signs in. If a tool answers `AUTHENTICATION_REQUIRED`, the NAS has no session: tell the user once, in plain words, to sign in on their private sign-in page, wait for them to say they have, then repeat the call. Don't retry in a loop, and **never ask for, accept or repeat a NAS password or one-time code in the chat**. If they paste one, tell them not to share it. See [references/auth.md](references/auth.md).
 
 ### Multi-step workflows: minimize round-trips
 
@@ -117,7 +116,6 @@ Optional companion services: skip when README says optional and main app works; 
 
 ## Anti-patterns to avoid
 
-- **Calling `synology_login` reflexively.** Auto-login almost always handled it.
 - **Asking the user for their NAS password or one-time code, or telling them to put one in a file or the chat.** Signing in is theirs to do privately; your part is to say the NAS needs it.
 - **Fanning out to 4 health tools when the user asked "how's the NAS doing?"** Use `synology_health_summary`.
 - **Inventing paths like `/Documents/foo` or `~/photos`.** Real paths start with `/volume1/`. List the parent if unsure.
@@ -136,8 +134,7 @@ Good response:
 3. Read the result. Check its `status` first: if it is `partial`, say which checks failed (`failed_checks`) instead of treating the missing sections as fine. Then surface anything red (degraded volumes, failing disks, high temps), and tell the user.
 
 Avoid:
-1. `synology_login` (unnecessary, and absent with manual authentication).
-2. `synology_system_info`, then `synology_utilization`, then `synology_disk_health`, then `synology_volume_status` (4 calls when 1 suffices).
+- `synology_system_info`, then `synology_utilization`, then `synology_disk_health`, then `synology_volume_status` (4 calls when 1 suffices).
 
 ## When tool descriptions disagree with this skill
 

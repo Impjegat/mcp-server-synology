@@ -150,3 +150,14 @@ test('the guide says both switches exist only in debug builds', () => {
   for (const { variable } of uses()) assert.ok(readme.includes(variable), `${variable} is not documented`);
   assert.match(readme, /A \*\*debug\*\* build[^\n]*has two switches that a release build does not contain/);
 });
+
+test('the version is the same wherever it is written', () => {
+  const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+  const version = JSON.parse(read('src-tauri', 'tauri.conf.json')).version;
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.equal(JSON.parse(read('package.json')).version, version);
+  assert.equal(JSON.parse(read('package-lock.json')).version, version);
+  assert.equal(JSON.parse(read('package-lock.json')).packages[''].version, version);
+  assert.equal(read('src-tauri', 'Cargo.toml').match(/^version = "([^"]+)"/m)[1], version);
+  assert.equal(read('src-tauri', 'Cargo.lock').match(/name = "synology-broker"\r?\nversion = "([^"]+)"/)[1], version);
+});

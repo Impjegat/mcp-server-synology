@@ -317,7 +317,7 @@ mod tests {
             cert_untrusted: false,
             windows_trusts: true,
             level: None,
-            update_pending: false,
+            update_notice: String::new(),
             generation: 7,
             stop_check: false,
             not_answering: false,

@@ -22,23 +22,27 @@ Importing this module has no side effects and imports nothing from the server.
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-# In the order the catalog shows them.
+# In the order the catalog and the private page show them. The names are the ones the
+# README, the private page and an application's own list of tools use, so that a category
+# is called the same everywhere.
 CATEGORIES: Tuple[Tuple[str, str], ...] = (
-    ("connection", "Connection"),
-    ("health", "Health and monitoring"),
-    ("files", "Files"),
-    ("downloads", "Downloads"),
-    ("containers", "Containers"),
-    ("sharing", "Sharing and NFS"),
-    ("accounts", "Users and groups"),
+    ("connection", "Authentication"),
+    ("files", "File System Operations"),
+    ("downloads", "Download Station Management"),
+    ("health", "Health Monitoring"),
+    ("containers", "Container Manager"),
+    ("sharing", "NFS Management"),
+    ("accounts", "User & Group Management"),
 )
 CATEGORY_TITLES: Dict[str, str] = dict(CATEGORIES)
 
 # Tools that work with nobody signed in: they only describe configuration, or
 # end a session. Everything else needs the user to have signed in.
-NO_SIGN_IN_NEEDED = frozenset(
-    {"synology_status", "synology_list_nas", "synology_login", "synology_logout"}
-)
+NO_SIGN_IN_NEEDED = frozenset({"synology_status", "synology_list_nas", "synology_logout"})
+
+# What a tool does to the NAS: the three permissions of a category on the private page.
+READ, WRITE, DELETE = "read", "write", "delete"
+LEVELS: Tuple[str, ...] = (READ, WRITE, DELETE)
 
 # Said once, to the model, in the description of the tool it calls first, and
 # only when the user signs in privately: otherwise a model that finds no session
@@ -95,13 +99,6 @@ CATALOG: Dict[str, ToolEntry] = {
         "connection",
         "Lists the NAS units this server knows about, with their addresses and whether each is signed in.",
         {},
-    ),
-    "synology_login": _e(
-        "Sign in (legacy mode only)",
-        "connection",
-        "Signs in with a username and password given in the call. It exists only in legacy mode: "
-        "with manual authentication it is not offered at all, because a password must never pass "
-        "through an AI application. The user signs in on the private page instead.",
     ),
     "synology_logout": _e(
         "Sign out",
@@ -406,15 +403,10 @@ CATALOG: Dict[str, ToolEntry] = {
     # -------------------------------------------------------------- accounts
     "synology_list_users": _e("List users", "accounts", "Every local user."),
     "synology_get_user": _e("User details", "accounts", "Details of one local user."),
-    "synology_create_user": _e(
-        "Create a user",
-        "accounts",
-        "Creates a local user. It takes a password for the new account.",
-    ),
     "synology_set_user": _e(
         "Change a user",
         "accounts",
-        "Renames a user, changes a password, or enables or disables the account.",
+        "Renames a user, changes the description or email, or enables or disables the account.",
     ),
     "synology_delete_user": _e("Delete a user", "accounts", "Deletes a local user."),
     "synology_list_groups": _e("List groups", "accounts", "Every local group."),
@@ -438,7 +430,6 @@ CATALOG: Dict[str, ToolEntry] = {
 
 # What a finished call is called in the owner's log (`activity.py`), which adds the device.
 DONE: Dict[str, str] = {
-    "synology_login": "Signed in",
     "synology_logout": "Signed out",
     "synology_status": "Checked the connection",
     "synology_list_nas": "Asked which devices there are",
@@ -478,7 +469,6 @@ DONE: Dict[str, str] = {
     "synology_create_share": "Created a shared folder",
     "synology_list_users": "Listed the users",
     "synology_get_user": "Read a user's details",
-    "synology_create_user": "Created a user",
     "synology_set_user": "Changed a user",
     "synology_delete_user": "Deleted a user",
     "synology_list_groups": "Listed the groups",
@@ -525,6 +515,26 @@ def title_for(name: str) -> Optional[str]:
     return found.title if found else None
 
 
+def full_title_for(name: str) -> Optional[str]:
+    """The title an application shows, with the category in front: an application lists
+    every tool in one row, so the title is the only place to say what it belongs to."""
+    found = CATALOG.get(name)
+    return f"{CATEGORY_TITLES[found.category]}: {found.title}" if found else None
+
+
+def levels(
+    names: Iterable[str], read_only: Iterable[str], destructive: Iterable[str]
+) -> Dict[str, str]:
+    """READ, WRITE or DELETE for each of `names` that has an entry here, in the order of
+    the catalog. `read_only` and `destructive` are the server's own classification."""
+    names, read_only, destructive = set(names), set(read_only), set(destructive)
+    return {
+        name: DELETE if name in destructive else READ if name in read_only else WRITE
+        for name in CATALOG
+        if name in names
+    }
+
+
 def described(name: str, description: Optional[str], *, manual_authentication: bool) -> str:
     """The description to serve for `name`: what the tool's definition says, plus
     the notes that matter to a model. Safe to apply twice."""
@@ -566,7 +576,6 @@ def render_markdown(
     account_enumeration: Iterable[str],
     session_tools: Iterable[str],
     broker_default: Iterable[str],
-    never_granted: Iterable[str],
 ) -> str:
     """The catalog as Markdown. Pure: every input is passed in, so the same text
     comes out wherever it is run. `definitions` maps a tool ID to its input
@@ -576,7 +585,6 @@ def render_markdown(
     enumeration = frozenset(account_enumeration)
     session = frozenset(session_tools)
     broker = frozenset(broker_default)
-    never = frozenset(never_granted)
 
     def restricted_ok(name: str) -> bool:
         return name not in enumeration and (name in session or name in read_only)
@@ -610,7 +618,7 @@ def render_markdown(
         "### Turning a tool on",
         "",
         "- **Restricted mode** is on by default and offers only browsing and monitoring tools, "
-        "plus sign-in and sign-out. Setting `RESTRICTED_MODE=false` makes every registered tool "
+        "plus sign-out. Setting `RESTRICTED_MODE=false` makes every registered tool "
         "available: the tools that change things, and also the account and permission tools. Those "
         "only read, but a list of every account is a different level of trust from a list of files, "
         "so they are off in restricted mode.",
@@ -619,8 +627,7 @@ def render_markdown(
         "broker's restricted mode: to give a client a tool that changes things, restricted mode "
         "must be off as well as the tool in that client's entry. It is off when "
         '`RESTRICTED_MODE=false`, or when the policy says `"restricted_mode": false`, which '
-        "wins when present; the private page's write switch sets both together. "
-        "`synology_login` can never be granted.",
+        "wins when present; the private page's tick boxes set both together.",
         "",
     ]
 
@@ -657,7 +664,7 @@ def render_markdown(
             if found.sends_content:
                 notes.append("Contents go to the AI provider.")
             blocked = _credential_fields(schema)
-            if blocked and name not in never:
+            if blocked:
                 fields = ", ".join(f"`{field}`" for field in blocked)
                 if any(field in schema.get("required", []) for field in blocked):
                     notes.append(
@@ -669,12 +676,8 @@ def render_markdown(
                         f"Through the adapter, leave out {fields}: the adapter refuses a call "
                         "that carries a field named like a credential."
                     )
-            if name == "synology_login":
-                notes.append("Legacy mode only.")
             what = " ".join([found.summary, *notes])
-            if name in never:
-                default = "Legacy mode only"
-            elif name in broker and restricted_ok(name):
+            if name in broker and restricted_ok(name):
                 default = "Yes"
             elif restricted_ok(name):
                 default = "Restricted mode only"
@@ -712,7 +715,7 @@ def render_current() -> str:
     `mcp_server.py` and the broker's default policy. Imports the server, so it
     is not called at import time."""
     import mcp_server
-    from broker.policy import DEFAULT_TOOLS, NEVER_TOOLS, ClientPolicy
+    from broker.policy import DEFAULT_TOOLS, ClientPolicy
 
     # A client with no `tools` entry gets DEFAULT_TOOLS, plus disconnect, which
     # the policy adds by its own rule; ask it rather than repeat the rule.
@@ -722,7 +725,7 @@ def render_current() -> str:
     server = mcp_server.SynologyMCPServer()
     definitions = {
         tool.name: tool.input_schema
-        for tool in [*server._get_tool_definitions(), *server._all_session_tool_definitions()]
+        for tool in [*server._get_tool_definitions(), *server._session_tool_definitions()]
     }
     return render_markdown(
         definitions=definitions,
@@ -731,5 +734,4 @@ def render_current() -> str:
         account_enumeration=mcp_server._ACCOUNT_ENUMERATION_TOOLS,
         session_tools=mcp_server._SESSION_TOOLS,
         broker_default=default_client.allowed_tools(),
-        never_granted=NEVER_TOOLS,
     )

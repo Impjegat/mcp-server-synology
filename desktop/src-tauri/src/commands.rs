@@ -17,6 +17,7 @@ use tauri::{
 };
 use zeroize::Zeroizing;
 
+use crate::config::Config;
 use crate::launch::{self, Owned, UpdateError};
 use crate::state::{close_blocked, AppState, Phase, Stage, Status, BROKER_COMMIT};
 use crate::{monitor, tray, trust};
@@ -103,13 +104,8 @@ pub fn get_status(webview: Webview, state: State<'_, AppState>) -> Result<Status
 /// How an attempt to start the broker ended.
 enum Attempt {
     Launched(Owned),
-    /// Windows ran nothing as the account (a wrong password, say). A pending update is
-    /// still pending.
+    /// Windows could not start the broker as the account (a wrong password, say).
     NotStarted(String),
-    /// The update ran and failed. It is dropped, so the next start is a plain one.
-    UpdateFailed(String),
-    /// The update, if any, is done; the broker itself could not be started.
-    LaunchFailed(String),
 }
 
 /// Start the broker as its own Windows account, after bringing its code to this app's
@@ -129,7 +125,7 @@ pub async fn start_broker(
     if password.is_empty() {
         return Err("Enter the password for the broker's Windows account.".to_string());
     }
-    let updating = {
+    {
         let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(inner.phase, Phase::Starting | Phase::Running) {
             return Err("The broker is already running.".to_string());
@@ -138,45 +134,36 @@ pub async fn start_broker(
             // Stop is still finding out whether the broker really ended.
             return Err("The broker is still being stopped. Try again in a few seconds.".to_string());
         }
-        let updating = inner.update_pending;
         // Any look at the broker already on its way is from before this start.
         inner.bump();
         inner.phase = Phase::Starting;
-        inner.stage = Some(if updating { Stage::Updating } else { Stage::Launching });
+        inner.stage = Some(Stage::Launching);
         inner.message.clear();
+        inner.update_notice.clear();
         inner.not_answering = false;
         // The time the broker has to answer is counted from when it is launched, not
         // from here: an update comes first and takes as long as it takes.
         inner.starting_since = None;
         inner.misses = 0;
         inner.attention = None;
-        updating
-    };
+    }
     publish(&app);
 
     let config = state.config.clone();
     let worker = app.clone();
     let attempt = tauri::async_runtime::spawn_blocking(move || {
-        if updating {
-            match launch::update(
-                &config.account,
-                &password,
-                &config.broker_checkout,
-                BROKER_COMMIT,
-                &config.broker_python,
-            ) {
-                Ok(()) => {}
-                Err(UpdateError::NotStarted(message)) => return Attempt::NotStarted(message),
-                Err(UpdateError::Failed(message)) => return Attempt::UpdateFailed(message),
-            }
-            {
+        // A new app brings the broker along: its code is updated first if it is older.
+        match bring_up_to_date(&worker, &config, &password) {
+            Ok(()) => {}
+            Err(UpdateError::NotStarted(message)) => return Attempt::NotStarted(message),
+            // The version that is there still works, so start that one and say so.
+            Err(UpdateError::Failed(message)) => {
                 let state = worker.state::<AppState>();
                 let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                inner.update_pending = false;
-                inner.stage = Some(Stage::Launching);
+                inner.update_notice = message;
             }
-            publish(&worker);
         }
+        set_stage(&worker, Stage::Launching);
         match launch::spawn(
             &config.account,
             &password,
@@ -184,7 +171,6 @@ pub async fn start_broker(
             config.stop_broker_on_quit,
         ) {
             Ok(owned) => Attempt::Launched(owned),
-            Err(message) if updating => Attempt::LaunchFailed(message),
             Err(message) => Attempt::NotStarted(message),
         }
     })
@@ -200,11 +186,7 @@ pub async fn start_broker(
                 inner.starting_since = Some(Instant::now());
                 None
             }
-            Ok(Attempt::NotStarted(message)) | Ok(Attempt::LaunchFailed(message)) => Some(message),
-            Ok(Attempt::UpdateFailed(message)) => {
-                inner.update_pending = false;
-                Some(message)
-            }
+            Ok(Attempt::NotStarted(message)) => Some(message),
             Err(message) => Some(message),
         };
         // A failure is told through the status, which the window shows as a notice:
@@ -218,6 +200,33 @@ pub async fn start_broker(
     }
     publish(&app);
     Ok(())
+}
+
+/// Bring the broker's code to this app's version if it is older, telling the window only
+/// then that it is being updated. A build that knows no version changes nothing.
+fn bring_up_to_date(app: &AppHandle, config: &Config, password: &str) -> Result<(), UpdateError> {
+    if !launch::commit_ok(BROKER_COMMIT) {
+        return Ok(());
+    }
+    let (account, checkout) = (&config.account, &config.broker_checkout);
+    if !launch::needs_update(account, password, checkout, BROKER_COMMIT)? {
+        return Ok(());
+    }
+    set_stage(app, Stage::Updating);
+    launch::update(account, password, checkout, BROKER_COMMIT, &config.broker_python)
+}
+
+/// Tell the window how far the start has got.
+fn set_stage(app: &AppHandle, stage: Stage) {
+    {
+        let state = app.state::<AppState>();
+        let mut inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.stage == Some(stage) {
+            return;
+        }
+        inner.stage = Some(stage);
+    }
+    publish(app);
 }
 
 /// Said when ending what the app started did not end the broker.
@@ -298,7 +307,7 @@ pub async fn stop(app: &AppHandle) -> Result<(), String> {
         inner.message = STILL_RUNNING.to_string();
         drop(inner);
         publish(app);
-        // An error, so that nothing that needs the broker gone (Update Broker) goes on.
+        // An error, so that nothing that needs the broker gone goes on.
         return Err(STILL_RUNNING.to_string());
     }
     publish(app);
@@ -357,8 +366,8 @@ pub fn spawn_stop(app: &AppHandle) {
     });
 }
 
-/// Stop the broker and mark the next start as one that first brings the broker's code
-/// to this app's version. The password is asked for then, as for any start.
+/// Stop a broker that is older than this app. The next start brings its code to this
+/// app's version; the password is asked for then, as for any start.
 #[tauri::command]
 pub async fn prepare_update(webview: Webview, app: AppHandle) -> Result<(), String> {
     require_main(&webview)?;
@@ -379,10 +388,7 @@ pub async fn prepare_update(webview: Webview, app: AppHandle) -> Result<(), Stri
             _ => {}
         }
     }
-    stop(&app).await?;
-    state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).update_pending = true;
-    publish(&app);
-    Ok(())
+    stop(&app).await
 }
 
 /// Offer the `ca_file` certificate to Windows' Root store for this Windows account.

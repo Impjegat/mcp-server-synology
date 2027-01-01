@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+- **Settings says what each client may do, per category of tools and tool by tool.** A client's part of a device's card is a table with a row for each category and ticks for Read, Write and Delete, a count of the tools that are on, and an **i** that lists them with a tick each. The folders are under File System Operations. A client keeps exactly the tools it had until a tick is changed. The private-page level is now 15 and the app requires 15.
+- **The desktop app updates the broker by itself.** At a start, with the password that is typed anyway, it brings the broker's code to its own version if that is older. The code is switched last, so an update that fails leaves the previous version, which is then started, with a notice.
+- **The desktop app has a version number**, starting at 0.5.0, under Sign out.
+- **Check certificate** says that a certificate is in order and, for one you approved, when (`certificate_approved` in the NAS's entry; one approved before this has no date).
+
+### Changed
+- The categories have the same names in the README, on the private page and in an AI application, where the category stands in front of each tool's title ("Container Manager: Stop a container"). The tools' own names are unchanged.
+- "Keep a request to sign in for" is now "Keep sign-in request banner for (minutes)". It works as before.
+
+### Removed
+- **No tool takes a password any more**, because one must never pass through an AI application: `synology_login` and `synology_create_user` are gone, and so are the `password` field of `synology_set_user` and the `username` and `password` fields of `ds_create_task`. With `AUTO_LOGIN=false` in legacy mode nothing signs in; use manual authentication instead. A broker policy that still lists `synology_create_user` keeps working.
+
 ### Fixed
 - **You are told when the NAS ends a client's sign-in.** The private-page level is now 12 and the app requires 12, so a rebuilt app offers Update Broker.
   - When the NAS refused a session (106, 107 or 119), the call that found out left no request to sign in; only the client's next one did. The request is now made at once, so its bar and notification are too.
